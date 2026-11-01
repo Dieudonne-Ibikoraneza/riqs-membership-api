@@ -11,6 +11,8 @@ import {
   getProcessingFeePaymentStatus,
   initiateAnnualRenewalPayment,
   getAnnualRenewalPaymentStatus,
+  initiateUpgradeFeePayment,
+  getUpgradeFeePaymentStatus,
   initiateFirstYearFeePayment,
   getFirstYearFeePaymentStatus,
   getBalance,
@@ -331,7 +333,7 @@ router.get('/annual-renewal/status/:transactionId', requireAuth, paymentRateLimi
  * /api/v1/payments/first-year-fee/initiate:
  *   post:
  *     summary: Initiate a First Year Fee Mobile Money payment
- *     description: Same member-initiated Mobile Money flow used elsewhere, applied to an outstanding First Year Fee — covers both a brand-new membership's first-year fee and a mentorship/APC upgrade's pending-upgrade fee. The gateway's callback (or the status-poll fallback) clears the transaction and activates the membership/upgrade automatically.
+ *     description: Same member-initiated Mobile Money flow used elsewhere, applied to an outstanding First Year Fee — covers both a brand-new membership's first-year fee and an Associate award's membership fee. The gateway's callback (or the status-poll fallback) clears the transaction and activates the membership/upgrade automatically.
  *     tags:
  *       - Payments & Invoices
  *     requestBody:
@@ -358,6 +360,45 @@ router.get('/annual-renewal/status/:transactionId', requireAuth, paymentRateLimi
  *       500:
  *         description: Internal server error.
  */
+/**
+ * @openapi
+ * /api/v1/payments/upgrade-fee/initiate:
+ *   post:
+ *     summary: Pay an approved APC + Stamp Fee invoice via Mobile Money
+ *     description: Pays the stored APC invoice total, including unpaid membership years. Cleared payment permits assessment scheduling; membership upgrades still require a passed assessment and council approval.
+ *     tags: [Payments & Invoices]
+ *     security: [{ BearerAuth: [] }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [transactionId, mobilephone]
+ *             properties:
+ *               transactionId: { type: string, format: uuid }
+ *               mobilephone: { type: string }
+ *     responses:
+ *       200: { description: Payment initiated or confirmed }
+ *       400: { description: Invoice unavailable or unsupported currency }
+ *       409: { description: Payment already pending }
+ * /api/v1/payments/upgrade-fee/status/{transactionId}:
+ *   get:
+ *     summary: Check the member's APC upgrade invoice payment
+ *     tags: [Payments & Invoices]
+ *     security: [{ BearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: transactionId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     responses:
+ *       200: { description: Current payment status }
+ *       404: { description: Transaction not found }
+ */
+router.post('/upgrade-fee/initiate', requireAuth, paymentRateLimiter, initiateUpgradeFeePayment);
+router.get('/upgrade-fee/status/:transactionId', requireAuth, paymentRateLimiter, getUpgradeFeePaymentStatus);
+
 router.post('/first-year-fee/initiate', requireAuth, paymentRateLimiter, initiateFirstYearFeePayment);
 
 /**

@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { prisma } from '../config/db';
+import { accountAccessError } from '../services/accountAccess';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-key';
 
@@ -45,6 +47,15 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
       membershipClass: decoded.membershipClass || 'Student', // professional tier
     };
 
+    try {
+      const member = await prisma.member.findUnique({ where: { id: decoded.id }, select: { isLocked: true, renewalDeactivatedAt: true } });
+      if (!member) return res.status(401).json({ error: 'This account is no longer available.' });
+      const denied = accountAccessError(member);
+      if (denied) return res.status(403).json(denied);
+    } catch (error: any) {
+      console.error('[Auth Middleware] Account status lookup failed:', error.message);
+      return res.status(503).json({ error: 'Account status could not be checked. Please try again shortly.' });
+    }
     next();
   } catch (err: any) {
     if (err.name === 'TokenExpiredError') {

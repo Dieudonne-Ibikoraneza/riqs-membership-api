@@ -66,7 +66,7 @@ router.get('/:id', getCategoryById);
  * /api/v1/categories/{id}:
  *   put:
  *     summary: Update Category pricing and details (Admin Only)
- *     description: Updates the category fees (processing, first year, annual, stamp). Requires Admin role.
+ *     description: Updates the category fees (processing, annual membership, APC + Stamp Fee). Requires Admin role.
  *     tags:
  *       - System Parameters
  *     security:
@@ -91,6 +91,8 @@ router.get('/:id', getCategoryById);
  *                 type: number
  *               first_year_fee:
  *                 type: number
+ *                 deprecated: true
+ *                 description: Legacy alias for annual_renewal_fee; annual_renewal_fee takes precedence when both are provided.
  *               annual_renewal_fee:
  *                 type: number
  *               stamp_fee:
@@ -131,7 +133,6 @@ router.put('/:id', requireAuth, requireRole('Admin'), updateCategory);
  *               - category_name
  *               - category_code
  *               - processing_fee
- *               - first_year_fee
  *               - annual_renewal_fee
  *             properties:
  *               location:
@@ -148,6 +149,8 @@ router.put('/:id', requireAuth, requireRole('Admin'), updateCategory);
  *                 type: number
  *               first_year_fee:
  *                 type: number
+ *                 deprecated: true
+ *                 description: Legacy alias for annual_renewal_fee; annual_renewal_fee takes precedence when both are provided.
  *               annual_renewal_fee:
  *                 type: number
  *               stamp_fee:

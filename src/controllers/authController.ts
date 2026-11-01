@@ -2,6 +2,7 @@ import { Response, Request } from 'express';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../config/db';
+import { accountAccessError } from '../services/accountAccess';
 import { sendMail } from '../config/mailer';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -101,6 +102,9 @@ export async function verifyOtp(req: Request, res: Response) {
       return res.status(404).json({ error: 'User not found.' });
     }
 
+    const denied = accountAccessError(member);
+    if (denied) return res.status(403).json(denied);
+
     if (member.otpCode !== otp) {
       return res.status(400).json({ error: 'Invalid verification code.' });
     }
@@ -165,17 +169,8 @@ export async function login(req: Request, res: Response) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
-    if (member.isLocked) {
-      // A lock that has passed its `lockedUntil` date hasn't been cleaned up yet by the
-      // nightly cron job (which permanently deletes accounts still locked past that date —
-      // see cronJobs.ts) — until that sweep runs, treat it as expired and let the login
-      // proceed rather than blocking on a lock that's no longer meant to be in effect.
-      const lockExpired = member.lockedUntil && member.lockedUntil <= new Date();
-      if (!lockExpired) {
-        return res.status(403).json({ error: 'Your account has been locked. Please contact the administrator.' });
-      }
-      await prisma.member.update({ where: { id: member.id }, data: { isLocked: false, lockedUntil: null } });
-    }
+    const denied = accountAccessError(member);
+    if (denied) return res.status(403).json(denied);
 
     // Some existing users might have 'SUPABASE_AUTH_MANAGED' as password if they migrated.
     // We should handle this gracefully if they try to login locally.

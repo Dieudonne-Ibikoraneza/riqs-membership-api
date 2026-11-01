@@ -1,9 +1,10 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
-import { ApcStatus, MemberClass } from '@prisma/client';
+import { ApcStatus, MemberClass, Prisma } from '@prisma/client';
 import { sendRawMail, sendMail } from '../config/mailer';
-import { getCertificateCode } from '../utils/membershipUtils';
+import { ensureApcInvoice, apcSchedulingPaymentError, notifyApcInvoice, prepareApcBilling, APC_PAYMENT_REQUIRED } from '../services/apcScheduling';
+import { createUpgradeInvoice, invoiceHtml, InvoiceItem } from '../services/upgradeBilling';
 
 /**
  * Return the next available membership number for a certificate prefix.
@@ -11,8 +12,8 @@ import { getCertificateCode } from '../utils/membershipUtils';
  * removed (for example, 0001 and 0003 would make count + 1 collide with
  * 0003). Derive the maximum numeric suffix instead.
  */
-export async function nextMembershipId(prefix: string): Promise<string> {
-  const members = await prisma.member.findMany({
+export async function nextMembershipId(prefix: string, db: Prisma.TransactionClient = prisma): Promise<string> {
+  const members = await db.member.findMany({
     where: { membershipId: { startsWith: prefix } },
     select: { membershipId: true }
   });
@@ -23,7 +24,7 @@ export async function nextMembershipId(prefix: string): Promise<string> {
   }, 0) + 1;
 
   let candidate = `${prefix}${String(next).padStart(4, '0')}`;
-  while (await prisma.member.findUnique({ where: { membershipId: candidate } })) {
+  while (await db.member.findUnique({ where: { membershipId: candidate } })) {
     next += 1;
     candidate = `${prefix}${String(next).padStart(4, '0')}`;
   }
@@ -88,7 +89,8 @@ export async function requestAPC(req: AuthenticatedRequest, res: Response) {
       }
     });
 
-    return res.status(201).json({ message: 'APC Upgrade requested successfully.', assessment });
+    await prepareApcBilling(assessment.id);
+    return res.status(201).json({ message: 'APC requested. The APC + Stamp Fee invoice must be paid and verified before scheduling.', assessment });
   } catch (error: any) {
     console.error('[Request APC] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error requesting APC.' });
@@ -135,52 +137,43 @@ export async function registerAPC(req: AuthenticatedRequest, res: Response) {
   }
 
   try {
-    const app = await prisma.application.findUnique({ where: { id: applicationId } });
-    if (!app) return res.status(404).json({ error: 'Application not found.' });
-
-    const existingReq = await prisma.apcAssessment.findFirst({
-      where: { applicationId, status: 'Requested' }
-    });
-
-    let assessment;
-    if (existingReq) {
-      assessment = await prisma.apcAssessment.update({
-        where: { id: existingReq.id },
-        data: {
-          assessmentPeriodStart: periodStart,
-          assessmentPeriodEnd: periodEnd,
-          status: 'Scheduled',
-          updatedAt: new Date()
-        }
-      });
-    } else {
-      assessment = await prisma.apcAssessment.create({
-        data: {
-          memberId: app.memberId,
-          applicationId,
-          assessmentPeriodStart: periodStart,
-          assessmentPeriodEnd: periodEnd,
-          status: 'Scheduled'
-        }
-      });
-    }
-
-    const member = await prisma.member.findUnique({ where: { id: app.memberId } });
-    if (member) {
-      sendMail(member.email, 'apc_scheduled', {
-        name: member.fullName,
-        date: formatAssessmentPeriod(periodStart, periodEnd)
-      }).catch(console.error);
-    }
-
-    return res.status(201).json({
-      message: 'Assessment of Professional Competency (APC) board successfully scheduled.',
-      assessment
-    });
+    const result = await schedulePaidApc(applicationId, periodStart, periodEnd);
+    if (result.prepared) await notifyApcInvoice(result.prepared);
+    if (!result.success) return res.status(result.status || 402).json({ error: result.error, invoiceId: result.prepared?.invoice.id });
+    return res.status(201).json({ message: 'APC board successfully scheduled.', assessment: result.assessment });
   } catch (error: any) {
+    if (error.message === 'MEMBERSHIP_PAYMENT_PENDING') return res.status(402).json({ error: APC_PAYMENT_REQUIRED });
     console.error('[Register APC] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error scheduling APC board.' });
   }
+}
+
+async function schedulePaidApc(applicationId: string, periodStart: Date, periodEnd: Date | null) {
+  const result = await prisma.$transaction(async tx => {
+    const app = await tx.application.findUnique({ where: { id: applicationId } });
+    if (!app) return { success: false as const, status: 404, error: 'Application not found.' };
+    if (app.status !== 'Approved') return { success: false as const, status: 400, error: 'Application must be approved before scheduling APC.' };
+    let assessment = await tx.apcAssessment.findFirst({ where: { applicationId }, orderBy: { createdAt: 'desc' } });
+    if (assessment && ['Passed', 'Pending_Approval', 'Attended'].includes(assessment.status || '')) {
+      return { success: false as const, status: 409, error: 'This assessment cannot be rescheduled in its current status.' };
+    }
+    if (!assessment || ['Failed', 'No_Show'].includes(assessment.status || '')) {
+      assessment = await tx.apcAssessment.create({ data: { memberId: app.memberId, applicationId, status: 'Requested' } });
+    }
+    const prepared = await ensureApcInvoice(tx, assessment.id);
+    const error = await apcSchedulingPaymentError(tx, prepared);
+    if (error) return { success: false as const, status: 402, error, prepared };
+    const scheduled = await tx.apcAssessment.update({ where: { id: assessment.id }, data: {
+      assessmentPeriodStart: periodStart, assessmentPeriodEnd: periodEnd, status: 'Scheduled', updatedAt: new Date()
+    } });
+    return { success: true as const, assessment: scheduled, prepared };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  if (result.success) {
+    await sendMail(result.prepared.assessment.member.email, 'apc_scheduled', {
+      name: result.prepared.assessment.member.fullName, date: formatAssessmentPeriod(periodStart, periodEnd)
+    }).catch(console.error);
+  }
+  return result;
 }
 
 // Shared by gradeAPC (to preview what a Pass would mean) and approveAPCGrade (to actually
@@ -281,7 +274,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
     const apc = await prisma.apcAssessment.findUnique({
       where: { id: assessmentId },
       include: {
-        application: { include: { category: { select: { categoryCode: true, categoryName: true, stampFee: true, currency: true } } } },
+        application: { include: { category: true } },
         member: true
       }
     });
@@ -333,95 +326,84 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
       newCertCode = resolved.newCertCode;
       if (resolved.targetCategoryCode) {
         targetCategory = await prisma.membershipCategory.findFirst({
-          where: { categoryCode: resolved.targetCategoryCode, entityType: 'Individual' }
+          where: { categoryCode: resolved.targetCategoryCode, entityType: 'Individual', location: apc.application.category.location }
         });
       }
     }
 
-    const transactions: any[] = [
-      prisma.apcAssessment.update({
+    if (newClass && !targetCategory) return res.status(400).json({ error: 'A valid destination category is required for this upgrade.' });
+
+    let upgradeInvoice: any = null;
+    const updatedApc = await prisma.$transaction(async (tx) => {
+      const live = await tx.apcAssessment.findUnique({ where: { id: assessmentId } });
+      if (live?.status !== 'Pending_Approval') throw new Error('APC_ALREADY_CONFIRMED');
+      const application = await tx.application.findUnique({ where: { id: apc.applicationId } });
+      if (newClass && application?.pendingUpgradeClass) throw new Error('UPGRADE_ALREADY_PENDING');
+      let updated = await tx.apcAssessment.update({
         where: { id: assessmentId },
         data: {
           status: mappedStatus,
           scorePercentage: apc.proposedScorePercentage,
           assessmentNotes: apc.proposedAssessmentNotes,
-          stampFeePaid: apc.proposedStampFeePaid || false,
-          licenseIssued: apc.proposedLicenseIssued || false,
+          stampFeePaid: mappedStatus === 'Passed' ? false : apc.proposedStampFeePaid || false,
+          licenseIssued: mappedStatus === 'Passed' ? false : apc.proposedLicenseIssued || false,
           proposedStatus: null,
           proposedScorePercentage: null,
           proposedAssessmentNotes: null,
           proposedStampFeePaid: null,
           proposedLicenseIssued: null,
-          approvedByEmail: req.user.email,
+          approvedByEmail: req.user!.email,
           approvedAt: new Date(),
           updatedAt: new Date()
         }
-      }),
-      prisma.auditLog.create({
+      });
+      await tx.auditLog.create({
         data: {
           memberId: apc.memberId,
-          actionByEmail: req.user.email,
+          actionByEmail: req.user!.email,
           actionType: 'APC_APPROVED',
-          details: `APC ${assessmentId} grade of "${mappedStatus}" (staged by ${apc.gradedByEmail}) confirmed by ${req.user.email}. Score: ${apc.proposedScorePercentage || 'N/A'}%`
+          details: `APC ${assessmentId} grade of "${mappedStatus}" (staged by ${apc.gradedByEmail}) confirmed by ${req.user!.email}. Score: ${apc.proposedScorePercentage || 'N/A'}%`
         }
-      })
-    ];
+      });
 
-    // Rather than upgrading the member immediately, hold the upgrade pending payment of the
-    // new category's first-year fee. The membershipClass and membershipId are only applied
-    // once that fee's FinancialTransaction is cleared (see verifyPayment in
-    // paymentController.ts). Passing the APC no longer grants the Mentor role by itself —
-    // members now either apply for it (mentorApplicationController.requestMentorStatus) or an
-    // Admin/Approver promotes them directly from their profile.
-    if (newClass && targetCategory) {
-      const transactionReference = `UPG-${apc.applicationId.slice(0, 8)}-${Date.now()}`;
-
-      transactions.push(
-        prisma.application.update({
+      if (newClass && targetCategory) {
+        upgradeInvoice = await createUpgradeInvoice(tx, assessmentId, apc.application, targetCategory, apc.member.membershipExpiresAt);
+        await tx.application.update({
           where: { id: apc.applicationId },
           data: {
             pendingUpgradeClass: newClass,
             pendingUpgradeCategoryId: targetCategory.id,
-            pendingUpgradeCertCode: newCertCode
+            pendingUpgradeCertCode: newCertCode,
+            pendingUpgradePromoteToMentor: false
           }
-        })
-      );
-
-      if (targetCategory.firstYearFee && Number(targetCategory.firstYearFee) > 0) {
-        transactions.push(
-          prisma.financialTransaction.create({
-            data: {
-              memberId: apc.memberId,
-              applicationId: apc.applicationId,
-              amount: targetCategory.firstYearFee,
-              currency: targetCategory.currency || 'RWF',
-              txType: 'First_Year_Fee',
-              transactionReference,
-              status: 'Unpaid'
-            }
-          })
-        );
+        });
+        if (upgradeInvoice.status === 'Paid' || Number(upgradeInvoice.amount) === 0) {
+          const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
+          await tx.member.update({ where: { id: apc.memberId }, data: {
+            membershipId, membershipClass: newClass, membershipExpiresAt: upgradeInvoice.membershipCoverageUntil && (!apc.member.membershipExpiresAt || upgradeInvoice.membershipCoverageUntil > apc.member.membershipExpiresAt) ? upgradeInvoice.membershipCoverageUntil : apc.member.membershipExpiresAt, updatedAt: new Date()
+          } });
+          await tx.application.update({ where: { id: apc.applicationId }, data: {
+            categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null,
+            pendingUpgradeCertCode: null, pendingUpgradePromoteToMentor: false
+          } });
+          if (upgradeInvoice.status !== 'Paid') upgradeInvoice = await tx.financialTransaction.update({ where: { id: upgradeInvoice.id }, data: { status: 'Paid', clearedAt: new Date() } });
+          updated = await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true, licenseIssued: true } });
+        }
+        await tx.auditLog.create({ data: {
+          memberId: apc.memberId,
+          actionByEmail: req.user!.email,
+          actionType: upgradeInvoice.status === 'Paid' ? 'MEMBERSHIP_UPGRADE_ACTIVATED' : 'APC_UPGRADE_PENDING_PAYMENT',
+          details: `Upgrade to ${newClass} (${targetCategory.categoryName}) approved. Invoice ${upgradeInvoice.transactionReference}: ${upgradeInvoice.amount} ${upgradeInvoice.currency}, including ${upgradeInvoice.membershipYears} unpaid membership year(s) and APC + Stamp Fee.`
+        } });
       }
-
-      transactions.push(
-        prisma.auditLog.create({
-          data: {
-            memberId: apc.memberId,
-            actionByEmail: req.user.email,
-            actionType: 'APC_UPGRADE_PENDING_PAYMENT',
-            details: `APC passed. Upgrade to ${newClass} (${targetCategory.categoryName}) approved, pending payment of the first-year fee before the new membership ID is issued.`
-          }
-        })
-      );
-    }
-
-    const [updatedApc] = await prisma.$transaction(transactions);
+      return updated;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     // Send email notification only now that the result is final and confirmed.
     if (['Passed', 'Failed'].includes(mappedStatus) && apc.member?.email) {
-      const emailSubject = `APC Assessment Result: ${mappedStatus}`;
-      const feeLine = newClass && targetCategory && targetCategory.firstYearFee && Number(targetCategory.firstYearFee) > 0
-        ? `<p><strong>First-year fee due:</strong> ${Number(targetCategory.firstYearFee).toLocaleString()} ${targetCategory.currency || 'RWF'}</p>`
+      const emailSubject = upgradeInvoice ? 'RIQS Membership Upgrade — APC + Stamp Fee Invoice' : `APC Assessment Result: ${mappedStatus}`;
+      const feeLine = upgradeInvoice
+        ? invoiceHtml(upgradeInvoice.transactionReference, upgradeInvoice.currency, upgradeInvoice.invoiceItems as InvoiceItem[])
         : '';
       const emailBody = `
         <div style="font-family: sans-serif; color: #333;">
@@ -430,7 +412,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
           <p>The results for your recent APC board assessment have been finalized and confirmed.</p>
           <p><strong>Final Outcome:</strong> ${mappedStatus}</p>
           ${apc.proposedScorePercentage ? `<p><strong>Score:</strong> ${apc.proposedScorePercentage}%</p>` : ''}
-          ${newClass && targetCategory ? `<p style="color: #059669; font-weight: bold;">Congratulations! You have been approved for an upgrade to ${newClass} (${targetCategory.categoryName}).</p>${feeLine}<p>To be recognized under this new class and receive your new membership ID and credentials, please log in to your RIQS dashboard Payments page and pay the first-year membership fee above. Your new membership ID and the benefits of this class will be issued once payment is verified.</p>` : ''}
+          ${newClass && targetCategory ? `<p style="color: #059669; font-weight: bold;">Congratulations! You have been approved for an upgrade to ${newClass} (${targetCategory.categoryName}).</p>${feeLine}${upgradeInvoice?.status === 'Paid' ? '<p>Your invoice is cleared. Your upgrade is active and your new credentials are available in the portal.</p>' : `<p>To be recognized under this new class and receive your new membership ID and credentials, please log in to your RIQS dashboard Payments page and pay the upgrade invoice above. Your new membership ID and the benefits of this class will be issued once payment is verified. <a href="${process.env.FRONTEND_URL || 'http://localhost:3000'}/dashboard/payments">View and pay your invoice</a>.</p>`}` : ''}
           <p>Please log in to your RIQS dashboard to view any specific feedback or notes from your examiners.</p>
           <br/>
           <p>Best regards,</p>
@@ -460,6 +442,10 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
 
     return res.status(200).json({ message: `APC assessment confirmed: ${mappedStatus}.`, assessment: updatedApc });
   } catch (error: any) {
+    if (['MEMBERSHIP_PAYMENT_PENDING', 'APC_ALREADY_CONFIRMED', 'UPGRADE_ALREADY_PENDING'].includes(error.message) || error.code === 'P2034' || error.code === 'P2002') {
+      return res.status(409).json({ error: error.message === 'MEMBERSHIP_PAYMENT_PENDING' ? 'A membership payment is awaiting confirmation. Complete its verification before approving this upgrade.' : 'The assessment or its payments changed. Refresh and try again.' });
+    }
+    if (error.message === 'UPGRADE_CURRENCY_MISMATCH') return res.status(400).json({ error: 'The source and destination categories must use the same currency.' });
     console.error('[Approve APC Grade] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error confirming APC assessment grade.' });
   }
@@ -524,13 +510,13 @@ export async function awardAssociate(req: AuthenticatedRequest, res: Response) {
       })
     ];
 
-    if (targetCategory.firstYearFee && Number(targetCategory.firstYearFee) > 0) {
+    if (targetCategory.annualRenewalFee && Number(targetCategory.annualRenewalFee) > 0) {
       upgradeOps.push(
         prisma.financialTransaction.create({
           data: {
             memberId: app.memberId,
             applicationId,
-            amount: targetCategory.firstYearFee,
+            amount: targetCategory.annualRenewalFee,
             currency: targetCategory.currency || 'RWF',
             txType: 'First_Year_Fee',
             transactionReference,
@@ -789,65 +775,20 @@ export async function bulkScheduleApc(req: AuthenticatedRequest, res: Response) 
 
   try {
     const uniqueIds = Array.from(new Set(applicationIds as string[]));
-
-    const [apps, existingAssessments] = await Promise.all([
-      prisma.application.findMany({ where: { id: { in: uniqueIds } } }),
-      prisma.apcAssessment.findMany({ where: { applicationId: { in: uniqueIds } } })
-    ]);
-
-    const appById = new Map(apps.map(a => [a.id, a]));
-    const existingByAppId = new Map(existingAssessments.map(a => [a.applicationId, a]));
-
-    const results = uniqueIds.map(appId => {
-      const app = appById.get(appId);
-      if (!app) return { applicationId: appId, success: false, error: 'Application not found.' };
-      return { applicationId: appId, success: true, memberId: app.memberId };
-    });
-
-    const validApps = results.filter((r): r is { applicationId: string; success: true; memberId: string } => r.success);
-    const toUpdateIds = validApps
-      .filter(r => existingByAppId.has(r.applicationId))
-      .map(r => existingByAppId.get(r.applicationId)!.id);
-    const toCreate = validApps.filter(r => !existingByAppId.has(r.applicationId));
-
-    await Promise.all([
-      toUpdateIds.length > 0 ? prisma.apcAssessment.updateMany({
-        where: { id: { in: toUpdateIds } },
-        data: {
-          assessmentPeriodStart: periodStart,
-          assessmentPeriodEnd: periodEnd,
-          status: 'Scheduled',
-          updatedAt: new Date()
-        }
-      }) : Promise.resolve(),
-      toCreate.length > 0 ? prisma.apcAssessment.createMany({
-        data: toCreate.map(r => ({
-          memberId: r.memberId,
-          applicationId: r.applicationId,
-          assessmentPeriodStart: periodStart,
-          assessmentPeriodEnd: periodEnd,
-          status: 'Scheduled' as const
-        }))
-      }) : Promise.resolve()
-    ]);
-
-    const memberIds = Array.from(new Set(validApps.map(r => r.memberId)));
-    const members = await prisma.member.findMany({ where: { id: { in: memberIds } } });
-    const memberById = new Map(members.map(m => [m.id, m]));
-    for (const r of validApps) {
-      const member = memberById.get(r.memberId);
-      if (member) {
-        sendMail(member.email, 'apc_scheduled', {
-          name: member.fullName,
-          date: formatAssessmentPeriod(periodStart, periodEnd)
-        }).catch(console.error);
+    const results = [];
+    for (const applicationId of uniqueIds) {
+      try {
+        const result = await schedulePaidApc(applicationId, periodStart, periodEnd);
+        if (result.prepared) await notifyApcInvoice(result.prepared);
+        results.push({ applicationId, success: result.success, ...(!result.success ? { error: result.error } : {}) });
+      } catch (error: any) {
+        results.push({ applicationId, success: false, error: error.message === 'MEMBERSHIP_PAYMENT_PENDING' ? APC_PAYMENT_REQUIRED : error.message });
       }
     }
-
-    const successful = results.filter(r => r.success).length;
-    return res.status(200).json({
+    const successful = results.filter(result => result.success).length;
+    return res.status(successful ? 200 : 402).json({
       message: `Scheduled ${successful} of ${results.length} assessments.`,
-      results
+      ...(successful === 0 ? { error: results[0]?.error || APC_PAYMENT_REQUIRED } : {}), results
     });
   } catch (error: any) {
     console.error('[Bulk Schedule APC] Error:', error.message);

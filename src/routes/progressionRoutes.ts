@@ -37,7 +37,7 @@ router.get('/apc/status', requireAuth, getAPCStatus);
  * /api/v1/progression/apc/request:
  *   post:
  *     summary: Request an APC Upgrade (Graduate only)
- *     description: Creates an ApcAssessment record with status 'Requested' for the Admin to schedule.
+ *     description: Creates a Requested assessment and its APC + Stamp Fee invoice. Payment must clear before scheduling.
  *     tags:
  *       - Progression & APC
  *     responses:
@@ -53,7 +53,7 @@ router.post('/apc/request', requireAuth, requestAPC);
  * /api/v1/progression/apc/register:
  *   post:
  *     summary: Schedule a new APC Board (Admin, Approver, or Admin Assistant)
- *     description: Assigns a candidate an assessment period (one month, or a month range) for their Assessment of Professional Competency. The exact date and time are confirmed separately by the Secretariat.
+ *     description: Assigns a candidate an assessment period (one month, or a month range) for their Assessment of Professional Competency. The exact date and time are confirmed separately by the Secretariat. APC + Stamp Fee and two membership years must be paid and verified first; otherwise returns 402 without scheduling.
  *     tags:
  *       - Progression & APC
  *     requestBody:
@@ -141,7 +141,7 @@ router.post('/apc/grade', requireAuth, requireRoles(['admin', 'approver', 'admin
  * /api/v1/progression/apc/grade/approve:
  *   post:
  *     summary: Confirm or reject a staged APC grade — step 2 of 2 (Admin/Approver only)
- *     description: Approving applies the staged grade for real — class upgrade + first-year fee invoice on Pass, and the results email is sent only now. Rejecting discards the staged grade and reverts the assessment to its pre-grading status so it can be re-graded.
+ *     description: Approving applies the staged grade for real — membership upgrade on Pass once the prepaid APC invoice is cleared (legacy unpaid invoices remain pending payment), and the results email is sent only now. Rejecting discards the staged grade and reverts the assessment to its pre-grading status so it can be re-graded.
  *     tags:
  *       - Progression & APC
  *     requestBody:
@@ -182,7 +182,7 @@ router.post('/apc/grade/approve', requireAuth, requireRoles(['admin', 'approver'
  * /api/v1/progression/apc/bulk-schedule:
  *   post:
  *     summary: Bulk schedule APC assessments (Admin, Approver, or Admin Assistant)
- *     description: Schedule multiple APC assessments with a common assessment period.
+ *     description: Schedule eligible paid candidates with a common assessment period. Unpaid candidates remain unscheduled with a per-candidate payment-required error. Returns 402 when no candidate is eligible.
  *     tags:
  *       - Progression & APC
  *     requestBody:

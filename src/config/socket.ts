@@ -1,6 +1,8 @@
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
+import { prisma } from './db';
+import { accountAccessError } from '../services/accountAccess';
 
 let io: Server;
 
@@ -18,7 +20,7 @@ export function initializeSocket(server: HttpServer) {
     }
   });
 
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     try {
       const token = socket.handshake.auth.token;
       if (!token) {
@@ -26,6 +28,8 @@ export function initializeSocket(server: HttpServer) {
       }
 
       const decoded = jwt.verify(token, JWT_SECRET) as { id: string; role?: string };
+      const member = await prisma.member.findUnique({ where: { id: decoded.id }, select: { isLocked: true, renewalDeactivatedAt: true } });
+      if (!member || accountAccessError(member)) return next(new Error('Authentication error: Account is unavailable.'));
       (socket as any).user = decoded;
       next();
     } catch (error) {
@@ -44,6 +48,14 @@ export function initializeSocket(server: HttpServer) {
     if (user.role && ['Admin', 'Reviewer', 'Approver'].includes(user.role)) {
       socket.join('admins');
     }
+
+    socket.use(async (_packet, next) => {
+      try {
+        const member = await prisma.member.findUnique({ where: { id: user.id }, select: { isLocked: true, renewalDeactivatedAt: true } });
+        if (!member || accountAccessError(member)) { socket.disconnect(true); return; }
+        next();
+      } catch { next(new Error('Account status could not be checked.')); }
+    });
 
     // Client can explicitly join a ticket room when viewing it
     socket.on('join_ticket', (ticketId: string) => {
@@ -85,4 +97,8 @@ export function emitTicketReply(ticketId: string, reply: any, receiverUserId: st
     // If it's a member replying, notify the admins globally
     io.to('admins').emit('ticket_notification', { ticketId, type: 'reply', reply });
   }
+}
+
+export function disconnectMemberSessions(memberId: string) {
+  if (io) io.in(memberId).disconnectSockets(true);
 }

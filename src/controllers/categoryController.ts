@@ -29,7 +29,7 @@ export async function getAllCategories(req: Request, res: Response) {
       category_code: cat.categoryCode,
       processing_fee: cat.processingFee,
       currency: cat.currency,
-      first_year_fee: cat.firstYearFee,
+      first_year_fee: cat.annualRenewalFee,
       annual_renewal_fee: cat.annualRenewalFee,
       stamp_fee: cat.stampFee,
       supported_honors: cat.supportedHonors,
@@ -62,7 +62,7 @@ export async function getCategoryById(req: Request, res: Response) {
       category_code: cat.categoryCode,
       processing_fee: cat.processingFee,
       currency: cat.currency,
-      first_year_fee: cat.firstYearFee,
+      first_year_fee: cat.annualRenewalFee,
       annual_renewal_fee: cat.annualRenewalFee,
       stamp_fee: cat.stampFee,
       supported_honors: cat.supportedHonors,
@@ -107,8 +107,7 @@ export async function updateCategory(req: Request, res: Response) {
         categoryCode: category_code !== undefined ? category_code : existingCat.categoryCode,
         processingFee: processing_fee !== undefined ? processing_fee : existingCat.processingFee,
         currency: currency !== undefined ? currency : existingCat.currency,
-        firstYearFee: first_year_fee !== undefined ? first_year_fee : existingCat.firstYearFee,
-        annualRenewalFee: annual_renewal_fee !== undefined ? annual_renewal_fee : existingCat.annualRenewalFee,
+        annualRenewalFee: annual_renewal_fee ?? first_year_fee ?? existingCat.annualRenewalFee,
         stampFee: stamp_fee !== undefined ? stamp_fee : existingCat.stampFee,
         supportedHonors: supported_honors !== undefined && Array.isArray(supported_honors) ? supported_honors : (existingCat.supportedHonors as any),
         requiredDocuments: required_documents !== undefined && Array.isArray(required_documents) ? required_documents : (existingCat.requiredDocuments as any),
@@ -161,7 +160,7 @@ export async function updateCategory(req: Request, res: Response) {
         category_code: updatedCat.categoryCode,
         processing_fee: updatedCat.processingFee,
         currency: updatedCat.currency,
-        first_year_fee: updatedCat.firstYearFee,
+        first_year_fee: updatedCat.annualRenewalFee,
         annual_renewal_fee: updatedCat.annualRenewalFee,
         stamp_fee: updatedCat.stampFee,
         supported_honors: updatedCat.supportedHonors,
@@ -193,7 +192,7 @@ export async function createCategory(req: Request, res: Response) {
       optional_documents
     } = req.body;
 
-    if (!location || !entity_type || !category_name || !category_code || processing_fee === undefined || first_year_fee === undefined || annual_renewal_fee === undefined) {
+    if (!location || !entity_type || !category_name || !category_code || processing_fee === undefined || (annual_renewal_fee === undefined && first_year_fee === undefined)) {
       return res.status(400).json({ error: 'Missing required fields to create a category.' });
     }
 
@@ -205,8 +204,7 @@ export async function createCategory(req: Request, res: Response) {
         categoryCode: category_code,
         processingFee: processing_fee,
         currency: currency || 'RWF',
-        firstYearFee: first_year_fee,
-        annualRenewalFee: annual_renewal_fee,
+        annualRenewalFee: annual_renewal_fee ?? first_year_fee,
         stampFee: stamp_fee || 0.00,
         supportedHonors: supported_honors || [],
         requiredDocuments: required_documents || [],
@@ -224,7 +222,7 @@ export async function createCategory(req: Request, res: Response) {
         category_code: newCat.categoryCode,
         processing_fee: newCat.processingFee,
         currency: newCat.currency,
-        first_year_fee: newCat.firstYearFee,
+        first_year_fee: newCat.annualRenewalFee,
         annual_renewal_fee: newCat.annualRenewalFee,
         stamp_fee: newCat.stampFee,
         supported_honors: newCat.supportedHonors,

@@ -130,7 +130,8 @@ model MembershipCategory {
   categoryCode      String           @map("category_code") @db.VarChar(10)
   processingFee     Decimal          @map("processing_fee") @db.Decimal(12, 2)
   currency          String?          @default("RWF") @db.VarChar(3)
-  firstYearFee      Decimal          @map("first_year_fee") @db.Decimal(12, 2)
+  // Kept only for older deployments; the database trigger mirrors annualRenewalFee.
+  legacyFirstYearFee Decimal         @default(0) @map("first_year_fee") @db.Decimal(12, 2) @ignore
   annualRenewalFee  Decimal          @map("annual_renewal_fee") @db.Decimal(12, 2)
   stampFee          Decimal?         @default(0.00) @map("stamp_fee") @db.Decimal(12, 2)
   supportedHonors   Json             @default("[]") @map("supported_honors")
@@ -172,6 +173,7 @@ model Member {
   otpExpiresAt           DateTime?    @map("otp_expires_at") @db.Timestamptz
   resetPasswordOtp       String?      @map("reset_password_otp") @db.VarChar(6)
   resetPasswordExpires   DateTime?    @map("reset_password_expires") @db.Timestamptz
+  renewalDeactivatedAt   DateTime?    @map("renewal_deactivated_at") @db.Timestamptz
   membershipExpiresAt    DateTime?    @map("membership_expires_at") @db.Timestamptz
   profilePhotoUrl        String?      @map("profile_photo_url")
   hasSeenOnboarding      Boolean?     @default(false) @map("has_seen_onboarding")
@@ -274,8 +276,8 @@ model Application {
   updatedAt                     DateTime?          @default(now()) @map("updated_at") @db.Timestamptz
 
   // Set when an APC pass or Associate award has been decided but is held pending
-  // the member paying the new category's first-year fee. Applied to the Member
-  // (and cleared here) once that FinancialTransaction is marked Cleared.
+  // payment of the membership/upgrade invoice. Applied to the Member
+  // (and cleared here) once that FinancialTransaction is marked Paid.
   pendingUpgradeClass           MemberClass?       @map("pending_upgrade_class")
   pendingUpgradeCategoryId      String?            @map("pending_upgrade_category_id") @db.Uuid
   pendingUpgradeCertCode        String?            @map("pending_upgrade_cert_code") @db.VarChar(10)
@@ -562,6 +564,16 @@ model FinancialTransaction {
   status               TransactionStatus? @default(Pending_Verification)
   verifiedByEmail      String?            @map("verified_by_email") @db.VarChar(255)
   rejectionReason      String?            @map("rejection_reason")
+  // Itemized APC upgrade invoice. Null membershipYears denotes a legacy transaction.
+  invoiceItems         Json?              @map("invoice_items")
+  membershipYears      Int?               @map("membership_years")
+  membershipCoverageUntil DateTime?       @map("membership_coverage_until") @db.Timestamptz
+  upgradeAssessmentId  String?            @unique @map("upgrade_assessment_id") @db.Uuid
+  renewalYear          Int?               @map("renewal_year")
+  renewalDueAt         DateTime?          @map("renewal_due_at") @db.Timestamptz
+  renewalBaseAmount    Decimal?           @map("renewal_base_amount") @db.Decimal(12, 2)
+  lateFeeMonths        Int                @default(0) @map("late_fee_months")
+  lateFeeAmount        Decimal            @default(0) @map("late_fee_amount") @db.Decimal(12, 2)
   invoiceUrl           String?            @map("invoice_url")
   receiptUrl           String?            @map("receipt_url")
   cpdDocumentUrl       String?            @map("cpd_document_url")
@@ -571,6 +583,9 @@ model FinancialTransaction {
   member      Member       @relation(fields: [memberId], references: [id], onDelete: Cascade)
   application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
 
+  renewalReminders RenewalReminder[]
+
+  @@unique([memberId, renewalYear])
   @@map("financial_transactions")
 }
 
@@ -650,4 +665,18 @@ model TicketReply {
   sender Member        @relation(fields: [senderId], references: [id], onDelete: Cascade)
 
   @@map("ticket_replies")
+}
+
+// Durable per-cycle notice claims prevent duplicate reminders across cron runs/instances.
+model RenewalReminder {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  transactionId String    @map("transaction_id") @db.Uuid
+  stage         Int
+  claimedAt     DateTime? @map("claimed_at") @db.Timestamptz
+  sentAt        DateTime? @map("sent_at") @db.Timestamptz
+  lastError     String?   @map("last_error")
+  transaction   FinancialTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+
+  @@unique([transactionId, stage])
+  @@map("renewal_reminders")
 }

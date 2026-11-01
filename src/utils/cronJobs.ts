@@ -3,169 +3,25 @@ import { prisma } from '../config/db';
 import cron from 'node-cron';
 import { sendRawMail } from '../config/mailer';
 import { buildDeleteNotificationEmail } from '../controllers/adminController';
+import { runRenewalChecks } from '../services/renewalBilling';
+import { RENEWAL_CRON, RENEWAL_TIMEZONE } from '../services/renewalPolicy';
 
-export function startCronJobs() {
-  console.log('[Cron Jobs] Initializing background tasks via node-cron...');
-
-  // 1. Daily Job: Expiration Check for Locked Accounts (Runs every midnight)
-  cron.schedule('50 19 * * *', async () => {
-    console.log('[Cron Jobs] Running expiration check for locked accounts...');
+// This cleanup only deletes accounts explicitly locked with an expired deletion deadline.
+// Renewal deactivation uses its own field and never enters this cleanup path.
+export async function cleanupExpiredLockedAccounts(now = new Date()) {
+  const accounts = await prisma.member.findMany({ where: { isLocked: true, lockedUntil: { lte: now } } });
+  for (const account of accounts) {
     try {
-      const expiredAccounts = await prisma.member.findMany({
-        where: {
-          isLocked: true,
-          lockedUntil: {
-            lte: new Date()
-          }
-        }
-      });
+      const deleted = await prisma.member.deleteMany({ where: { id: account.id, isLocked: true, lockedUntil: { lte: now } } });
+      if (!deleted.count) continue;
+      await sendRawMail({ to: account.email, subject: 'RIQS Account Deleted', html: buildDeleteNotificationEmail(account.fullName) });
+    } catch (error: any) { console.error('[Account Cleanup]', error.message); }
+  }
+}
 
-      if (expiredAccounts.length > 0) {
-        console.log(`[Cron Jobs] Found ${expiredAccounts.length} expired locked accounts to permanently delete.`);
-        for (const account of expiredAccounts) {
-          sendRawMail({
-            to: account.email,
-            subject: 'RIQS Account Deleted',
-            html: buildDeleteNotificationEmail(account.fullName)
-          }).catch((err: any) => console.error('[Cron Jobs] Failed to send account-deleted email:', err.message));
-
-          await prisma.member.delete({
-            where: { id: account.id }
-          });
-          console.log(`[Cron Jobs] Permanently deleted account ${account.email} (ID: ${account.id})`);
-        }
-      } else {
-        console.log('[Cron Jobs] No expired locked accounts found.');
-      }
-    } catch (error: any) {
-      console.error('[Cron Jobs] Error running account expiration job:', error.message);
-    }
-  });
-
-  // 2. Daily Job: Annual Renewal Checks
-  cron.schedule('50 19 * * *', async () => {
-    console.log('[Cron Jobs] Running annual renewal checks...');
+export async function runMentorshipChecks(now = new Date()) {
     try {
-      const today = new Date();
-      const currentYear = today.getFullYear();
-      const thresholdDate = new Date();
-      thresholdDate.setDate(today.getDate() + 30); // 30 days ahead
-
-      // Find members expiring within 30 days or already expired
-      const eligibleMembers = await prisma.member.findMany({
-        where: {
-          membershipExpiresAt: {
-            lte: thresholdDate,
-            not: null
-          }
-        },
-        include: {
-          applications: {
-            where: { status: 'Approved' },
-            orderBy: { createdAt: 'desc' },
-            take: 1,
-            include: { category: true }
-          }
-        }
-      });
-
-      if (eligibleMembers.length > 0) {
-        console.log(`[Cron Jobs] Found ${eligibleMembers.length} members due for annual renewal invoicing.`);
-        for (const member of eligibleMembers) {
-          const app = member.applications[0];
-          
-          // Check if an Annual_Renewal transaction exists for this member generated for the upcoming cycle
-          // Since billing cycle usually matches the year they are entering
-          const targetBillingYear = member.membershipExpiresAt!.getFullYear();
-          
-          const existingTx = await prisma.financialTransaction.findFirst({
-            where: {
-              memberId: member.id,
-              txType: 'Annual_Renewal',
-              status: { in: ['Unpaid', 'Pending_Verification', 'Failed'] }
-            }
-          });
-
-          // Also check if they already have a cleared transaction recently (in case they paid but expiry didn't bump yet)
-          const alreadyPaid = await prisma.financialTransaction.findFirst({
-             where: {
-               memberId: member.id,
-               txType: 'Annual_Renewal',
-               status: 'Paid',
-               createdAt: { gte: new Date(today.getFullYear(), today.getMonth() - 2, 1) }
-             }
-          });
-
-          if (!existingTx && !alreadyPaid) {
-            let feeAmount = 100;
-            let currency = 'USD';
-            let appId = undefined;
-
-            if (app && app.category?.annualRenewalFee) {
-              feeAmount = Number(app.category.annualRenewalFee);
-              currency = app.category.currency || 'RWF';
-              appId = app.id;
-            } else {
-               const isRwandan = member.countryOfOrigin === 'Rwanda';
-               feeAmount = isRwandan ? 50000 : 100;
-               currency = isRwandan ? 'RWF' : 'USD';
-            }
-
-            await prisma.financialTransaction.create({
-              data: {
-                memberId: member.id,
-                applicationId: appId,
-                amount: feeAmount,
-                currency: currency,
-                txType: 'Annual_Renewal',
-                transactionReference: `RENEW-${member.membershipId || member.id.substring(0, 8)}-${targetBillingYear}`,
-                status: 'Unpaid'
-              }
-            });
-
-            // Send Email Notification
-            try {
-              const { sendMail } = require('../config/mailer');
-              const expiryDateStr = member.membershipExpiresAt
-                ? new Date(member.membershipExpiresAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
-                : `31 December ${targetBillingYear}`;
-              await sendMail(member.email, 'renewal', {
-                name: member.fullName,
-                year: targetBillingYear,
-                fee: `${currency} ${Number(feeAmount).toLocaleString()}`,
-                expiry_date: expiryDateStr
-              });
-              console.log(`[Cron Jobs] Generated renewal invoice and sent notification to ${member.email}`);
-            } catch (err: any) {
-               console.error('[Cron Jobs] Failed to send renewal email:', err.message);
-               // A failed send here otherwise vanishes into the server console — record it
-               // so "the member says they never got the renewal notice" can be confirmed
-               // from data instead of re-checking SMTP logs after the fact.
-               try {
-                 await prisma.auditLog.create({
-                   data: {
-                     memberId: member.id,
-                     actionByEmail: 'system@riqs.rw',
-                     actionType: 'EMAIL_SEND_FAILED',
-                     details: `Failed to send the annual renewal notice to ${member.email}: ${err.message}`
-                   }
-                 });
-               } catch {}
-            }
-          }
-        }
-      } else {
-        console.log('[Cron Jobs] No members due for annual renewal found.');
-      }
-    } catch (error: any) {
-      console.error('[Cron Jobs] Error running annual renewal job:', error.message);
-    }
-  });
-
-  // 3. Daily Job: 2-Year Mentorship Checks
-  cron.schedule('50 19 * * *', async () => {
-    try {
-      const twoYearsAgo = new Date();
+      const twoYearsAgo = new Date(now);
       twoYearsAgo.setFullYear(twoYearsAgo.getFullYear() - 2);
 
       // Graduate members approved 2+ years ago with no passing APC and still Graduate class
@@ -188,7 +44,7 @@ export function startCronJobs() {
             where: {
               memberId: app.member.id,
               actionType: 'ASSOCIATE_ELIGIBLE_NOTIFIED',
-              createdAt: { gte: new Date(new Date().setMonth(new Date().getMonth() - 1)) }
+              createdAt: { gte: new Date(new Date(now).setMonth(new Date(now).getMonth() - 1)) }
             }
           });
           if (recentNotification) continue;
@@ -232,5 +88,22 @@ export function startCronJobs() {
     } catch (error: any) {
       console.error('[Cron Jobs] Error running 2-year mentorship completion job:', error.message);
     }
+}
+
+export async function runScheduledMaintenance(now = new Date()) {
+  for (const [name, task] of [
+    ['locked account cleanup', cleanupExpiredLockedAccounts],
+    ['renewal lifecycle', runRenewalChecks],
+    ['mentorship milestones', runMentorshipChecks]
+  ] as const) {
+    try { await task(now); }
+    catch (error: any) { console.error(`[Cron Jobs] ${name}:`, error.message); }
+  }
+}
+
+export function startCronJobs() {
+  console.log('[Cron Jobs] Scheduling maintenance at 00:00 and 12:00 Africa/Kigali.');
+  return cron.schedule(RENEWAL_CRON, () => runScheduledMaintenance(), {
+    timezone: RENEWAL_TIMEZONE, noOverlap: true, name: 'riqs-twice-daily-maintenance'
   });
 }

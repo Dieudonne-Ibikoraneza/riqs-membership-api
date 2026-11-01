@@ -11,19 +11,23 @@ let tx;
 let gatewayResult;
 let finalized;
 let receipts;
-const member = { id: 'member-1', membershipId: 'RIQS-1', fullName: 'Test Member', email: 'test@example.com' };
+const member = { membershipExpiresAt: new Date('2090-12-31T23:59:59Z'), countryOfOrigin: 'Rwanda', id: 'member-1', membershipId: 'RIQS-1', fullName: 'Test Member', email: 'test@example.com' };
 const application = { id: 'app-1', memberId: member.id, status: 'Draft', member, category: { processingFee: 10000, categoryName: 'Professional', currency: 'RWF' } };
 const prisma = {
+  $transaction: async operation => operation(prisma),
   member: { findUnique: async () => member },
   application: { findFirst: async () => application, findUnique: async () => application },
   financialTransaction: {
     findFirst: async ({ where }) => {
+      if (where.upgradeAssessmentId?.not === null && !tx?.upgradeAssessmentId) return null;
+      if (where.renewalYear != null && where.renewalYear !== tx?.renewalYear) return null;
       const states = where.status?.in || [where.status];
-      return tx && where.txType === tx.txType && (where.status === undefined || states.includes(tx.status)) ? tx : null;
+      return tx && (!where.txType || where.txType === tx.txType) && (where.status === undefined || states.includes(tx.status)) ? tx : null;
     },
     findUnique: async () => ({ ...tx, application, member }),
     findUniqueOrThrow: async () => tx,
     update: async ({ data }) => { tx = { ...tx, ...data }; return tx; },
+    updateMany: async ({ where, data }) => { if (!tx || (where.status?.in && !where.status.in.includes(tx.status))) return { count: 0 }; tx = { ...tx, ...data }; return { count: 1 }; },
     create: async ({ data }) => { tx = { id: 'fee-1', clearedAt: null, ...data }; return tx; }
   }
 };
@@ -47,7 +51,7 @@ const flows = [
 ];
 
 async function initiate(type, handler, status) {
-  tx = { id: 'fee-1', memberId: member.id, applicationId: application.id, txType: type, amount: 10000, currency: 'RWF', status: 'Unpaid', clearedAt: null };
+  tx = { id: 'fee-1', memberId: member.id, applicationId: application.id, txType: type, renewalYear: null, renewalDueAt: null, renewalBaseAmount: null, lateFeeMonths: 0, lateFeeAmount: 0, amount: 10000, currency: 'RWF', status: 'Unpaid', clearedAt: null };
   gatewayResult = { success: true, status, message: 'Thank you for initiating a new Payment.', ...(paymentOutcome(status) === 'failure' ? { statusdesc: 'Payment was not completed.' } : {}) };
   finalized = receipts = 0;
   const res = { status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };

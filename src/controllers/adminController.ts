@@ -1,3 +1,4 @@
+import { prepareApcBilling } from '../services/apcScheduling';
 import { RIQS_CONTACT } from '../config/riqs-contact';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
@@ -356,12 +357,12 @@ export async function handleReviewDecision(req: AuthenticatedRequest, res: Respo
           }
         })
       ];
-      if (app.category.firstYearFee && Number(app.category.firstYearFee) > 0) {
+      if (app.category.annualRenewalFee && Number(app.category.annualRenewalFee) > 0) {
         txOps.push(prisma.financialTransaction.create({
           data: {
             memberId: app.memberId,
             applicationId,
-            amount: app.category.firstYearFee,
+            amount: app.category.annualRenewalFee,
             currency: app.category.currency || 'RWF',
             txType: 'First_Year_Fee',
             transactionReference,
@@ -628,13 +629,13 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
         })
       ];
 
-      if (app.category.firstYearFee && Number(app.category.firstYearFee) > 0) {
+      if (app.category.annualRenewalFee && Number(app.category.annualRenewalFee) > 0) {
         txOps.push(
           prisma.financialTransaction.create({
             data: {
               memberId: app.memberId,
               applicationId: applicationId,
-              amount: app.category.firstYearFee,
+              amount: app.category.annualRenewalFee,
               currency: (app.category.currency || 'RWF') as string,
               txType: 'First_Year_Fee',
               transactionReference: `INV-${applicationId.slice(0, 8)}-${new Date().getFullYear()}`,
@@ -649,8 +650,8 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
       const paymentsUrl = 'https://ricos.rwandaiqs.org/dashboard/payments';
       try { await sendMail(app.member.email, "approved", { name: app.member.fullName, category: app.category.categoryName, paymentsUrl }); } catch (e) {}
       
-      if (app.category.firstYearFee && Number(app.category.firstYearFee) > 0) {
-        try { await sendMail(app.member.email, "invoice_generated", { name: app.member.fullName, txType: "First Year Membership Fee", amount: app.category.firstYearFee, currency: app.category.currency || 'RWF', reference: `INV-${applicationId.slice(0, 8)}-${new Date().getFullYear()}`, paymentsUrl }); } catch (e) {}
+      if (app.category.annualRenewalFee && Number(app.category.annualRenewalFee) > 0) {
+        try { await sendMail(app.member.email, "invoice_generated", { name: app.member.fullName, txType: "First Year Membership Fee", amount: app.category.annualRenewalFee, currency: app.category.currency || 'RWF', reference: `INV-${applicationId.slice(0, 8)}-${new Date().getFullYear()}`, paymentsUrl }); } catch (e) {}
       }
       
       return res.status(200).json({ message: 'Application approved. The first-year fee invoice is ready; membership credentials will be issued after payment clearance.' });
@@ -818,7 +819,7 @@ export async function getApplicationDetail(req: AuthenticatedRequest, res: Respo
       category_name: app.category.categoryName,
       category_code: app.category.categoryCode,
       processing_fee: app.category.processingFee,
-      first_year_fee: app.category.firstYearFee,
+      first_year_fee: app.category.annualRenewalFee,
       annual_renewal_fee: app.category.annualRenewalFee,
       stamp_fee: app.category.stampFee,
       currency: app.category.currency,
@@ -1103,8 +1104,7 @@ export async function updateSystemCategory(req: AuthenticatedRequest, res: Respo
       where: { id },
       data: {
         ...(processingFee !== undefined && { processingFee }),
-        ...(firstYearFee !== undefined && { firstYearFee }),
-        ...(annualRenewalFee !== undefined && { annualRenewalFee }),
+        ...((annualRenewalFee ?? firstYearFee) !== undefined && { annualRenewalFee: annualRenewalFee ?? firstYearFee }),
         ...(stampFee !== undefined && { stampFee }),
         ...(requiredDocuments !== undefined && Array.isArray(requiredDocuments) && { requiredDocuments }),
       }
@@ -1255,6 +1255,7 @@ export async function getMembersRegistry(req: AuthenticatedRequest, res: Respons
         isFellow: m.isFellow,
         isLocked: Boolean(m.isLocked && (!m.lockedUntil || m.lockedUntil > new Date())),
         lockedUntil: m.lockedUntil,
+        renewalDeactivatedAt: m.renewalDeactivatedAt?.toISOString() || null,
         isHonorary: m.isHonorary,
         honors: (m as any).honors || [],
         membershipClass: m.membershipClass,
@@ -2256,6 +2257,8 @@ export async function approveMentorshipUpgrade(req: AuthenticatedRequest, res: R
       });
     }
 
+    await prepareApcBilling(apcAssessment.id);
+
     // 3. Audit log
     await prisma.auditLog.create({
       data: {
@@ -2675,7 +2678,7 @@ function getOngoingMembershipChange(app: any): { type: string; label: string; li
   if (app.pendingUpgradeClass) {
     return {
       type: 'Pending_Upgrade_Payment',
-      label: `An upgrade to ${app.pendingUpgradeClass} has already been approved and is awaiting the member's first-year fee payment`,
+      label: `An upgrade to ${app.pendingUpgradeClass} has already been approved and is awaiting payment of the upgrade invoice`,
       linkType: 'application',
       linkId: app.id
     };
@@ -2740,6 +2743,10 @@ export async function changeMembershipCategory(req: AuthenticatedRequest, res: R
     const category = await prisma.membershipCategory.findUnique({ where: { id: newCategoryId } });
     if (!category) return res.status(404).json({ error: 'Category not found.' });
 
+    if (['Graduate', 'Associate'].includes(member.membershipClass || '') && ['PrQS', 'TcQS', 'F-PrQS', 'F-TcQS'].includes(category.categoryCode)) {
+      return res.status(409).json({ error: 'Use the APC council approval process for this upgrade so the required membership years and APC + Stamp Fee are invoiced before activation.' });
+    }
+
     let newClass = member.membershipClass;
     if (category.categoryName.toLowerCase().includes('professional')) newClass = 'Professional';
     else if (category.categoryName.toLowerCase().includes('technologist')) newClass = 'Technologist';
@@ -2779,7 +2786,7 @@ export async function changeMembershipCategory(req: AuthenticatedRequest, res: R
     });
 
     let invoiceUrl = '';
-    if (category.firstYearFee.toNumber() > 0) {
+    if (category.annualRenewalFee.toNumber() > 0) {
       const existingTx = await prisma.financialTransaction.findFirst({
          where: { 
            memberId: id, 
@@ -2791,7 +2798,7 @@ export async function changeMembershipCategory(req: AuthenticatedRequest, res: R
          const tx = await prisma.financialTransaction.create({
            data: {
              memberId: id,
-             amount: category.firstYearFee,
+             amount: category.annualRenewalFee,
              currency: category.currency || 'RWF',
              txType: 'First_Year_Fee',
              status: 'Unpaid',

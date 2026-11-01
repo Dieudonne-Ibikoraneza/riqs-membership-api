@@ -18,7 +18,6 @@ export async function getApplication(req: AuthenticatedRequest, res: Response) {
             categoryName: true,
             categoryCode: true,
             processingFee: true,
-            firstYearFee: true,
             annualRenewalFee: true,
             requiredDocuments: true,
             optionalDocuments: true
@@ -121,8 +120,8 @@ export async function getApplication(req: AuthenticatedRequest, res: Response) {
       applied_category_code: app.category.categoryCode,
       applied_category_name: app.category.categoryName,
       processing_fee: currentCategory?.processingFee || app.category.processingFee,
-      first_year_fee: currentCategory?.firstYearFee || app.category.firstYearFee,
-      annual_renewal_fee: currentCategory?.annualRenewalFee || app.category.annualRenewalFee,
+      first_year_fee: currentCategory?.annualRenewalFee ?? app.category.annualRenewalFee,
+      annual_renewal_fee: currentCategory?.annualRenewalFee ?? app.category.annualRenewalFee,
       reviewerNotes: app.status === 'Correction_Required' && app.statusHistory?.length > 0 ? app.statusHistory[0].reviewerNotes : null,
       category: undefined,
       educationRecords: undefined,

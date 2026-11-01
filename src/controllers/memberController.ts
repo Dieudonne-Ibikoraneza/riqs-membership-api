@@ -15,6 +15,7 @@ export async function getPublicMembersDirectory(req: Request, res: Response) {
 
     const whereClause: any = {
       membershipId: { not: null }, // Only show fully approved members
+      renewalDeactivatedAt: null,
       // Staff accounts never belong in the public register, whatever membership class
       // they happen to carry — exclude every privileged internal role.
       systemRole: { notIn: ['Admin', 'Admin_Assistant', 'Head_Reviewer', 'Reviewer', 'Approver', 'Teacher'] }
@@ -163,6 +164,7 @@ export async function verifyMember(req: Request, res: Response) {
         membershipId: true,
         membershipClass: true,
         membershipExpiresAt: true,
+        renewalDeactivatedAt: true,
         isFellow: true,
         isHonorary: true,
         honors: true,
@@ -184,7 +186,7 @@ export async function verifyMember(req: Request, res: Response) {
     }
 
     const app = member.applications[0];
-    const isExpired = Boolean(member.membershipExpiresAt && member.membershipExpiresAt < new Date());
+    const isExpired = Boolean(member.renewalDeactivatedAt || (member.membershipExpiresAt && member.membershipExpiresAt < new Date()));
 
     return res.status(200).json({
       found: true,

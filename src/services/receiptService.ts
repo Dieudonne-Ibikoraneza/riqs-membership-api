@@ -15,7 +15,7 @@ const TX_TYPE_LABELS: Record<string, string> = {
   Processing_Fee: 'Application Processing Fee',
   First_Year_Fee: 'First Year Membership Fee',
   Annual_Renewal: 'Annual Membership Renewal',
-  Stamp_Fee: 'Stamp Fee',
+  Stamp_Fee: 'APC + Stamp Fee',
   APC_Fee: 'APC Assessment Fee'
 };
 

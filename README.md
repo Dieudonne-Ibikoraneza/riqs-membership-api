@@ -72,6 +72,28 @@ npm start
 
 The build generates Prisma Client and compiles TypeScript into `dist/`.
 
+## Membership and APC upgrade billing
+
+System Settings uses **Annual Membership Fee** for both the first year and all renewals. The legacy `first_year_fee` API property is an alias of `annual_renewal_fee`; when both are submitted the annual value wins. The legacy database column is hidden from Prisma's client and synchronized by a trigger.
+
+Readiness for a Graduate/Associate APC assessment creates one itemized **APC + Stamp Fee** invoice and emails it to the member. Both individual and bulk scheduling reject candidates until this invoice is paid and at least two membership years have cleared. Older requested assessments get their invoice on the first scheduling attempt; that attempt returns a payment-required message without assigning an assessment period. The invoice contains the destination category's APC + Stamp Fee plus any shortfall below two paid membership years, priced at the member's current category annual fee. One year paid at RWF 50,000 plus an APC + Stamp Fee of RWF 100,000 produces RWF 150,000; two years paid produces RWF 100,000. Time elapsed alone is not payment credit. Gateway-confirmed renewals count even while their CPD report awaits review; unverified manual payments must be verified before approval.
+
+An existing open second-year renewal is folded into this invoice. Payment history and admin review show its line items. `/payments/upgrade-fee/initiate` and `/payments/upgrade-fee/status/:transactionId` support Mobile Money; manual proof must match the stored invoice total. Pre-assessment clearance marks the APC + Stamp Fee paid and preserves prepaid membership coverage, without changing the class or membership ID. Only a passed assessment and council confirmation activate the new class and ID. A zero balance satisfies the payment prerequisite automatically. Separate renewal collection is blocked while its membership year is bundled in an open upgrade invoice. Existing APC invoices issued before this migration retain their original payment terms.
+
+Apply `20261101140000_unified_membership_upgrade_billing` before starting the updated backend. Set the APC + Stamp Fee on each destination Professional/Technologist category; example amounts are not hardcoded. No external gateway or SMTP calls are made by the automated tests.
+
+## Twice-daily maintenance and renewal policy
+
+A single cron (`0 0,12 * * *`, timezone `Africa/Kigali`) runs at 00:00 and 12:00. It cleans up explicitly locked accounts whose deletion deadlines have expired, processes annual renewals, and checks mentorship milestones. A run cannot overlap itself. Expired explicit locks remain blocked at login until an administrator unlocks them or cleanup deletes them.
+
+For membership expiring on 31 December, renewal billing starts on 1 October. October, November and December each have one reminder slot, sent only while payment remains outstanding; a later payment stops subsequent reminders. Starting the system late sends the current reminder, without backfilling old notices. A unique `(member, renewal year)` key preserves one invoice per year, even after gateway/manual reference changes, and a durable per-invoice notice claim prevents twice-daily or multiple-server reminder duplication. Failed emails are retried on a later run. Existing open invoices are adopted with their quoted principal intact. Zero-fee categories are exempt.
+
+The deadline is the start of 1 January in Kigali. Each started overdue calendar month adds **5% of the original annual fee**, without compounding: RWF 50,000 becomes RWF 52,500 in January and RWF 55,000 in February. Invoices store principal and late fee separately. A pending gateway attempt or uploaded proof retains its quoted total while being resolved; a rejected proof resumes the current penalty calculation. Gateway-confirmed funds stop fees and reminders even if CPD review is still pending. Monthly fees also apply to the membership portion of an APC bundle, excluding the APC + Stamp Fee itself.
+
+After **12 full months** overdue (1 January of the following year), a separate `renewal_deactivated_at` flag blocks login, OTP completion, existing HTTP sessions, and socket access. This flag preserves records and never triggers locked-account deletion. The member is emailed and shown a Secretariat contact message. Staff can arrange payment/verification; completing the required renewal restores access once the remaining arrears are less than 12 months. The payment's named coverage year is used, so early payment or payment of old arrears does not accidentally skip a membership year.
+
+Apply `20261101170000_renewal_lifecycle` before running this version. New reminder and invoice amounts are displayed in the payment pages. Automated tests stub email and payment providers; they do not send live notices or collect money.
+
 ## Prisma and migrations
 
 ```bash
