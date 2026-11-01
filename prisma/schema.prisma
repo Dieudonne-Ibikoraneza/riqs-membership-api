@@ -127,6 +127,7 @@ model MembershipCategory {
   location          PracticeLocation
   entityType        EntityType       @map("entity_type")
   categoryName      String           @unique @map("category_name") @db.VarChar(100)
+  description       String           @default("") @db.Text
   categoryCode      String           @map("category_code") @db.VarChar(10)
   processingFee     Decimal          @map("processing_fee") @db.Decimal(12, 2)
   currency          String?          @default("RWF") @db.VarChar(3)

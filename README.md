@@ -148,3 +148,11 @@ Route middleware enforces Applicant, Mentor, Reviewer, Head Reviewer, Approver, 
 ## Repository layout
 
 `src/` contains TypeScript source; `prisma/schema.prisma` and `prisma/migrations/` contain database definitions; `Dockerfile`, `docker-compose.yml`, `scripts/deploy.sh`, and `.env.example` contain deployment/configuration assets.
+
+## Category names and descriptions
+
+The application category selector displays the exact `category_name` returned by the categories API. Saved draft names are refreshed by category ID, and unavailable category data shows a loading/error state instead of placeholder categories. Existing eligibility rules still determine which categories are offered for each practice location and entity type.
+
+Administrators can create or edit every category's formatted `description` in System Settings. The editor supports headings, bold, italic, underline, strikethrough, bullet and numbered lists, alignment, quotes and links, with an applicant preview. Descriptions are stored in the backend and rendered beside the selected category in the application form. Scripts, embedded resources, event handlers, unsupported CSS and unsafe URL schemes are removed on save and again in the browser; links open with `noopener noreferrer`.
+
+Apply `20261101190000_category_descriptions` before starting this version. It supplies editable initial guidance for all existing categories, including firms, foreign categories and custom categories. Seed reruns only supply descriptions for newly created categories and preserve administrator edits to existing descriptions. Descriptions may be cleared intentionally.

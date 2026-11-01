@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { prisma } from '../config/db';
+import { normalizeCategoryDescription, InvalidCategoryDescription } from '../services/categoryDescription';
+import defaultDescriptions from '../config/categoryDescriptions.json';
 import { PracticeLocation, EntityType } from '@prisma/client';
 
 // 1. Fetch all membership categories (public — needed by frontend registration wizard)
@@ -27,6 +29,7 @@ export async function getAllCategories(req: Request, res: Response) {
       entity_type: cat.entityType,
       category_name: cat.categoryName,
       category_code: cat.categoryCode,
+      description: cat.description,
       processing_fee: cat.processingFee,
       currency: cat.currency,
       first_year_fee: cat.annualRenewalFee,
@@ -60,6 +63,7 @@ export async function getCategoryById(req: Request, res: Response) {
       entity_type: cat.entityType,
       category_name: cat.categoryName,
       category_code: cat.categoryCode,
+      description: cat.description,
       processing_fee: cat.processingFee,
       currency: cat.currency,
       first_year_fee: cat.annualRenewalFee,
@@ -84,6 +88,7 @@ export async function updateCategory(req: Request, res: Response) {
     const {
       category_name,
       category_code,
+      description,
       processing_fee,
       currency,
       first_year_fee,
@@ -103,6 +108,7 @@ export async function updateCategory(req: Request, res: Response) {
     const updatedCat = await prisma.membershipCategory.update({
       where: { id },
       data: {
+        ...(description !== undefined && { description: normalizeCategoryDescription(description) }),
         categoryName: category_name !== undefined ? category_name : existingCat.categoryName,
         categoryCode: category_code !== undefined ? category_code : existingCat.categoryCode,
         processingFee: processing_fee !== undefined ? processing_fee : existingCat.processingFee,
@@ -158,6 +164,7 @@ export async function updateCategory(req: Request, res: Response) {
         entity_type: updatedCat.entityType,
         category_name: updatedCat.categoryName,
         category_code: updatedCat.categoryCode,
+        description: updatedCat.description,
         processing_fee: updatedCat.processingFee,
         currency: updatedCat.currency,
         first_year_fee: updatedCat.annualRenewalFee,
@@ -169,6 +176,7 @@ export async function updateCategory(req: Request, res: Response) {
       }
     });
   } catch (error: any) {
+    if (error instanceof InvalidCategoryDescription) return res.status(400).json({ error: error.message });
     console.error('[Update Category] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error updating category.' });
   }
@@ -182,6 +190,7 @@ export async function createCategory(req: Request, res: Response) {
       entity_type,
       category_name,
       category_code,
+      description,
       processing_fee,
       currency,
       first_year_fee,
@@ -201,6 +210,7 @@ export async function createCategory(req: Request, res: Response) {
         location: location as PracticeLocation,
         entityType: entity_type as EntityType,
         categoryName: category_name,
+        description: normalizeCategoryDescription(description === undefined ? defaultDescriptions.default : description),
         categoryCode: category_code,
         processingFee: processing_fee,
         currency: currency || 'RWF',
@@ -220,6 +230,7 @@ export async function createCategory(req: Request, res: Response) {
         entity_type: newCat.entityType,
         category_name: newCat.categoryName,
         category_code: newCat.categoryCode,
+        description: newCat.description,
         processing_fee: newCat.processingFee,
         currency: newCat.currency,
         first_year_fee: newCat.annualRenewalFee,
@@ -231,6 +242,7 @@ export async function createCategory(req: Request, res: Response) {
       }
     });
   } catch (error: any) {
+    if (error instanceof InvalidCategoryDescription) return res.status(400).json({ error: error.message });
     console.error('[Create Category] Error:', error.message);
     if (error.code === 'P2002') {
       return res.status(409).json({ error: 'A category with this name already exists.' });

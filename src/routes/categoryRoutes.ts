@@ -85,6 +85,10 @@ router.get('/:id', getCategoryById);
  *           schema:
  *             type: object
  *             properties:
+ *               description:
+ *                 type: string
+ *                 maxLength: 50000
+ *                 description: Formatted applicant guidance; unsafe HTML and links are removed.
  *               category_name:
  *                 type: string
  *               processing_fee:
@@ -141,6 +145,10 @@ router.put('/:id', requireAuth, requireRole('Admin'), updateCategory);
  *               entity_type:
  *                 type: string
  *                 enum: [Individual, Firm]
+ *               description:
+ *                 type: string
+ *                 maxLength: 50000
+ *                 description: Formatted applicant guidance; unsafe HTML and links are removed.
  *               category_name:
  *                 type: string
  *               category_code:

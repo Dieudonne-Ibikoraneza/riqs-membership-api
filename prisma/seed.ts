@@ -1,3 +1,4 @@
+import defaultCategoryDescriptions from '../src/config/categoryDescriptions.json';
 import { RIQS_CONTACT } from "../src/config/riqs-contact";
 import { PrismaClient, SystemRole, MemberClass } from '@prisma/client';
 import bcrypt from 'bcrypt';
@@ -467,6 +468,7 @@ async function main() {
       },
       create: {
         ...cat,
+        description: (defaultCategoryDescriptions as Record<string, string>)[cat.categoryCode] || defaultCategoryDescriptions.default,
         location: cat.location as any,
         entityType: cat.entityType as any,
         requiredDocuments: docs.requiredDocuments,

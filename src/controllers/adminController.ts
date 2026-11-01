@@ -1,3 +1,4 @@
+import { normalizeCategoryDescription, InvalidCategoryDescription } from '../services/categoryDescription';
 import { prepareApcBilling } from '../services/apcScheduling';
 import { RIQS_CONTACT } from '../config/riqs-contact';
 import { Response } from 'express';
@@ -1094,7 +1095,7 @@ export async function updateSystemCategory(req: AuthenticatedRequest, res: Respo
   }
 
   const { id } = req.params;
-  const { processingFee, firstYearFee, annualRenewalFee, stampFee, requiredDocuments } = req.body;
+  const { processingFee, firstYearFee, annualRenewalFee, stampFee, requiredDocuments, description } = req.body;
 
   try {
     const category = await prisma.membershipCategory.findUnique({ where: { id } });
@@ -1103,6 +1104,7 @@ export async function updateSystemCategory(req: AuthenticatedRequest, res: Respo
     const updatedCategory = await prisma.membershipCategory.update({
       where: { id },
       data: {
+        ...(description !== undefined && { description: normalizeCategoryDescription(description) }),
         ...(processingFee !== undefined && { processingFee }),
         ...((annualRenewalFee ?? firstYearFee) !== undefined && { annualRenewalFee: annualRenewalFee ?? firstYearFee }),
         ...(stampFee !== undefined && { stampFee }),
@@ -1120,6 +1122,7 @@ export async function updateSystemCategory(req: AuthenticatedRequest, res: Respo
 
     return res.status(200).json({ message: 'Category parameters updated successfully.', category: updatedCategory });
   } catch (error: any) {
+    if (error instanceof InvalidCategoryDescription) return res.status(400).json({ error: error.message });
     console.error('[Update System Category] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error updating category parameters.' });
   }
