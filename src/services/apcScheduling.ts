@@ -6,8 +6,9 @@ import { createUpgradeInvoice, invoiceHtml, InvoiceItem, paidMembershipYears } f
 export const APC_PAYMENT_REQUIRED = 'Cannot schedule this assessment. The APC + Stamp Fee and any outstanding membership fees needed to cover two membership years must be paid and verified first.';
 
 export async function ensureApcInvoice(tx: Prisma.TransactionClient, assessmentId: string) {
-  const assessment = await tx.apcAssessment.findUnique({ where: { id: assessmentId }, include: { application: { include: { category: true } }, member: true } });
+  const assessment = await tx.apcAssessment.findUnique({ where: { id: assessmentId }, include: { application: { include: { category: true, mentorshipAssignment: true } }, member: true } });
   if (!assessment) throw new Error('APC assessment not found.');
+  if (assessment.application.mentorshipAssignment?.status !== 'Approved') throw new Error('MENTORSHIP_APPROVAL_REQUIRED');
   const existing = await tx.financialTransaction.findFirst({ where: { upgradeAssessmentId: assessmentId } });
   if (existing) return { assessment, invoice: existing, created: false };
   const source = assessment.application.category;
@@ -19,7 +20,7 @@ export async function ensureApcInvoice(tx: Prisma.TransactionClient, assessmentI
   if (Number(invoice.amount) === 0) {
     invoice = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { status: 'Paid', clearedAt: new Date() } });
     await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true } });
-    if (invoice.membershipCoverageUntil) await tx.member.update({ where: { id: assessment.memberId }, data: { membershipExpiresAt: invoice.membershipCoverageUntil } });
+    if (invoice.membershipCoverageUntil && (!assessment.member.membershipExpiresAt || invoice.membershipCoverageUntil > assessment.member.membershipExpiresAt)) await tx.member.update({ where: { id: assessment.memberId }, data: { membershipExpiresAt: invoice.membershipCoverageUntil } });
   }
   return { assessment, invoice, created: true };
 }
@@ -41,16 +42,4 @@ export async function notifyApcInvoice(prepared: Awaited<ReturnType<typeof ensur
   } catch (error: any) {
     await prisma.auditLog.create({ data: { memberId: assessment.memberId, actionByEmail: 'system@riqs.rw', actionType: 'EMAIL_SEND_FAILED', details: `APC invoice ${invoice.id} email failed: ${error.message}` } });
   }
-}
-
-export async function prepareApcBilling(assessmentId: string) {
-  const prepared = await prisma.$transaction(tx => ensureApcInvoice(tx, assessmentId), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }).catch(error => {
-    // A membership proof already under review must settle before the shortfall can be priced.
-    // The Requested assessment stays blocked, and scheduling retries prepare its invoice.
-    if (error.message === 'MEMBERSHIP_PAYMENT_PENDING') return null;
-    throw error;
-  });
-  if (!prepared) return null;
-  await notifyApcInvoice(prepared);
-  return prepared.invoice;
 }

@@ -9,7 +9,8 @@
     "start": "node dist/index.js",
     "dev": "nodemon --watch src --ext ts,json --exec ts-node src/index.ts",
     "migrate": "ts-node src/database/migrate.ts",
-    "payments:check": "node scripts/check-urubutopay.cjs"
+    "payments:check": "node scripts/check-urubutopay.cjs",
+    "storage:check": "node scripts/check-storage.cjs"
   },
   "keywords": [
     "riqs",

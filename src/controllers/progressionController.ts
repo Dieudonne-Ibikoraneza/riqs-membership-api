@@ -3,8 +3,8 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
 import { ApcStatus, MemberClass, Prisma } from '@prisma/client';
 import { sendRawMail, sendMail } from '../config/mailer';
-import { ensureApcInvoice, apcSchedulingPaymentError, notifyApcInvoice, prepareApcBilling, APC_PAYMENT_REQUIRED } from '../services/apcScheduling';
-import { createUpgradeInvoice, invoiceHtml, InvoiceItem } from '../services/upgradeBilling';
+import { ensureApcInvoice, apcSchedulingPaymentError, notifyApcInvoice, APC_PAYMENT_REQUIRED } from '../services/apcScheduling';
+import { paidMembershipYears } from '../services/upgradeBilling';
 
 /**
  * Return the next available membership number for a certificate prefix.
@@ -81,17 +81,17 @@ export async function requestAPC(req: AuthenticatedRequest, res: Response) {
       return res.status(400).json({ error: 'You already have an APC board requested or scheduled for this application.' });
     }
 
-    const assessment = await prisma.apcAssessment.create({
-      data: {
-        memberId: req.user.id,
-        applicationId: app.id,
-        status: 'Requested'
-      }
-    });
-
-    await prepareApcBilling(assessment.id);
-    return res.status(201).json({ message: 'APC requested. The APC + Stamp Fee invoice must be paid and verified before scheduling.', assessment });
+    const prepared = await prisma.$transaction(async tx => {
+      const assessment = await tx.apcAssessment.create({ data: { memberId: req.user!.id, applicationId: app.id, status: 'Requested' } });
+      return ensureApcInvoice(tx, assessment.id);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    await notifyApcInvoice(prepared);
+    return res.status(201).json({ message: 'APC requested. The APC + Stamp Fee invoice must be paid and verified before scheduling.', assessment: prepared.assessment });
   } catch (error: any) {
+    if (error.message === 'MEMBERSHIP_PAYMENT_PENDING') return res.status(409).json({ error: 'A membership payment is awaiting verification. Please ask the Secretariat to review it before the APC invoice can be issued.' });
+    if (error.message === 'MENTORSHIP_APPROVAL_REQUIRED') return res.status(409).json({ error: 'Your mentorship upgrade request must be approved before APC billing.' });
+    if (['P2002', 'P2034'].includes(error.code)) return res.status(409).json({ error: 'The assessment or its payments changed. Refresh and try again.' });
+
     console.error('[Request APC] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error requesting APC.' });
   }
@@ -142,6 +142,7 @@ export async function registerAPC(req: AuthenticatedRequest, res: Response) {
     if (!result.success) return res.status(result.status || 402).json({ error: result.error, invoiceId: result.prepared?.invoice.id });
     return res.status(201).json({ message: 'APC board successfully scheduled.', assessment: result.assessment });
   } catch (error: any) {
+    if (error.message === 'MENTORSHIP_APPROVAL_REQUIRED') return res.status(409).json({ error: 'The mentorship upgrade request must be approved before issuing the APC invoice or scheduling an assessment.' });
     if (error.message === 'MEMBERSHIP_PAYMENT_PENDING') return res.status(402).json({ error: APC_PAYMENT_REQUIRED });
     console.error('[Register APC] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error scheduling APC board.' });
@@ -194,8 +195,8 @@ function resolveApcUpgradeTarget(categoryCode: string): { newClass: MemberClass;
 // 3. Grade APC Assessment — Step 1 of 2. An Admin Assistant (or Admin/Approver) stages a
 // grade here; nothing about the member's class, fees, or inbox changes yet. The grade sits as
 // `Pending_Approval` until an Admin/Approver calls approveAPCGrade below to confirm or reject
-// it — that's the only point at which the upgrade fee is invoiced and the results email goes
-// out, mirroring the existing Reviewer→Approver staging used for full applications.
+// it. APC fees were invoiced at mentorship approval and must already be cleared;
+// council confirmation publishes the result and activates a successful upgrade.
 export async function gradeAPC(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
 
@@ -259,8 +260,8 @@ export async function gradeAPC(req: AuthenticatedRequest, res: Response) {
 }
 
 // 3b. Confirm or reject a staged APC grade — Step 2 of 2 (Admin/Approver only). Approving
-// applies the exact same class-upgrade/fee/email logic the old single-step gradeAPC used to
-// run inline; rejecting just discards the staged grade and reverts to whatever the assessment's
+// requires the earlier APC invoice to be paid, activates the class, and publishes results;
+// rejecting discards the staged grade and reverts to whatever the assessment's
 // status was before grading, so it can be re-graded.
 export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
@@ -333,7 +334,6 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
 
     if (newClass && !targetCategory) return res.status(400).json({ error: 'A valid destination category is required for this upgrade.' });
 
-    let upgradeInvoice: any = null;
     const updatedApc = await prisma.$transaction(async (tx) => {
       const live = await tx.apcAssessment.findUnique({ where: { id: assessmentId } });
       if (live?.status !== 'Pending_Approval') throw new Error('APC_ALREADY_CONFIRMED');
@@ -367,33 +367,26 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
       });
 
       if (newClass && targetCategory) {
-        upgradeInvoice = await createUpgradeInvoice(tx, assessmentId, apc.application, targetCategory, apc.member.membershipExpiresAt);
-        await tx.application.update({
-          where: { id: apc.applicationId },
-          data: {
-            pendingUpgradeClass: newClass,
-            pendingUpgradeCategoryId: targetCategory.id,
-            pendingUpgradeCertCode: newCertCode,
-            pendingUpgradePromoteToMentor: false
-          }
-        });
-        if (upgradeInvoice.status === 'Paid' || Number(upgradeInvoice.amount) === 0) {
-          const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
-          await tx.member.update({ where: { id: apc.memberId }, data: {
-            membershipId, membershipClass: newClass, membershipExpiresAt: upgradeInvoice.membershipCoverageUntil && (!apc.member.membershipExpiresAt || upgradeInvoice.membershipCoverageUntil > apc.member.membershipExpiresAt) ? upgradeInvoice.membershipCoverageUntil : apc.member.membershipExpiresAt, updatedAt: new Date()
-          } });
-          await tx.application.update({ where: { id: apc.applicationId }, data: {
-            categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null,
-            pendingUpgradeCertCode: null, pendingUpgradePromoteToMentor: false
-          } });
-          if (upgradeInvoice.status !== 'Paid') upgradeInvoice = await tx.financialTransaction.update({ where: { id: upgradeInvoice.id }, data: { status: 'Paid', clearedAt: new Date() } });
-          updated = await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true, licenseIssued: true } });
+        const upgradeInvoice = await tx.financialTransaction.findFirst({ where: { upgradeAssessmentId: assessmentId } });
+        const payments = await tx.financialTransaction.findMany({ where: { memberId: apc.memberId } });
+        if (!upgradeInvoice || upgradeInvoice.memberId !== apc.memberId || upgradeInvoice.applicationId !== apc.applicationId || upgradeInvoice.status !== 'Paid' || paidMembershipYears(payments) < 2) {
+          throw new Error('APC_PAYMENT_REQUIRED');
         }
+        const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
+        await tx.member.update({ where: { id: apc.memberId }, data: {
+          membershipId, membershipClass: newClass,
+          membershipExpiresAt: upgradeInvoice.membershipCoverageUntil && (!apc.member.membershipExpiresAt || upgradeInvoice.membershipCoverageUntil > apc.member.membershipExpiresAt)
+            ? upgradeInvoice.membershipCoverageUntil : apc.member.membershipExpiresAt,
+          updatedAt: new Date()
+        } });
+        await tx.application.update({ where: { id: apc.applicationId }, data: {
+          categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null,
+          pendingUpgradeCertCode: null, pendingUpgradePromoteToMentor: false
+        } });
+        updated = await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true, licenseIssued: true } });
         await tx.auditLog.create({ data: {
-          memberId: apc.memberId,
-          actionByEmail: req.user!.email,
-          actionType: upgradeInvoice.status === 'Paid' ? 'MEMBERSHIP_UPGRADE_ACTIVATED' : 'APC_UPGRADE_PENDING_PAYMENT',
-          details: `Upgrade to ${newClass} (${targetCategory.categoryName}) approved. Invoice ${upgradeInvoice.transactionReference}: ${upgradeInvoice.amount} ${upgradeInvoice.currency}, including ${upgradeInvoice.membershipYears} unpaid membership year(s) and APC + Stamp Fee.`
+          memberId: apc.memberId, actionByEmail: req.user!.email, actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED',
+          details: `Council confirmed upgrade to ${newClass} (${targetCategory.categoryName}). Prepaid invoice ${upgradeInvoice.transactionReference} reused; no additional invoice issued.`
         } });
       }
       return updated;
@@ -401,10 +394,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
 
     // Send email notification only now that the result is final and confirmed.
     if (['Passed', 'Failed'].includes(mappedStatus) && apc.member?.email) {
-      const emailSubject = upgradeInvoice ? 'RIQS Membership Upgrade — APC + Stamp Fee Invoice' : `APC Assessment Result: ${mappedStatus}`;
-      const feeLine = upgradeInvoice
-        ? invoiceHtml(upgradeInvoice.transactionReference, upgradeInvoice.currency, upgradeInvoice.invoiceItems as InvoiceItem[])
-        : '';
+      const emailSubject = `APC Assessment Result: ${mappedStatus}`;
       const emailBody = `
         <div style="font-family: sans-serif; color: #333;">
           <h2>APC Assessment Results Published</h2>
@@ -412,7 +402,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
           <p>The results for your recent APC board assessment have been finalized and confirmed.</p>
           <p><strong>Final Outcome:</strong> ${mappedStatus}</p>
           ${apc.proposedScorePercentage ? `<p><strong>Score:</strong> ${apc.proposedScorePercentage}%</p>` : ''}
-          ${newClass && targetCategory ? `<p style="color: #059669; font-weight: bold;">Congratulations! You have been approved for an upgrade to ${newClass} (${targetCategory.categoryName}).</p>${feeLine}${upgradeInvoice?.status === 'Paid' ? '<p>Your invoice is cleared. Your upgrade is active and your new credentials are available in the portal.</p>' : `<p>To be recognized under this new class and receive your new membership ID and credentials, please log in to your RIQS dashboard Payments page and pay the upgrade invoice above. Your new membership ID and the benefits of this class will be issued once payment is verified. <a href="${process.env.FRONTEND_URL || 'http://localhost:3000'}/dashboard/payments">View and pay your invoice</a>.</p>`}` : ''}
+          ${newClass && targetCategory ? `<p style="color: #059669; font-weight: bold;">Congratulations! Your upgrade to ${newClass} (${targetCategory.categoryName}) is active. Your APC invoice is cleared and your new credentials are available in the portal.</p>` : ''}
           <p>Please log in to your RIQS dashboard to view any specific feedback or notes from your examiners.</p>
           <br/>
           <p>Best regards,</p>
@@ -442,6 +432,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
 
     return res.status(200).json({ message: `APC assessment confirmed: ${mappedStatus}.`, assessment: updatedApc });
   } catch (error: any) {
+    if (error.message === 'APC_PAYMENT_REQUIRED') return res.status(402).json({ error: APC_PAYMENT_REQUIRED });
     if (['MEMBERSHIP_PAYMENT_PENDING', 'APC_ALREADY_CONFIRMED', 'UPGRADE_ALREADY_PENDING'].includes(error.message) || error.code === 'P2034' || error.code === 'P2002') {
       return res.status(409).json({ error: error.message === 'MEMBERSHIP_PAYMENT_PENDING' ? 'A membership payment is awaiting confirmation. Complete its verification before approving this upgrade.' : 'The assessment or its payments changed. Refresh and try again.' });
     }
@@ -782,7 +773,7 @@ export async function bulkScheduleApc(req: AuthenticatedRequest, res: Response) 
         if (result.prepared) await notifyApcInvoice(result.prepared);
         results.push({ applicationId, success: result.success, ...(!result.success ? { error: result.error } : {}) });
       } catch (error: any) {
-        results.push({ applicationId, success: false, error: error.message === 'MEMBERSHIP_PAYMENT_PENDING' ? APC_PAYMENT_REQUIRED : error.message });
+        results.push({ applicationId, success: false, error: error.message === 'MEMBERSHIP_PAYMENT_PENDING' ? APC_PAYMENT_REQUIRED : error.message === 'MENTORSHIP_APPROVAL_REQUIRED' ? 'The mentorship upgrade request must be approved before APC billing and scheduling.' : error.message });
       }
     }
     const successful = results.filter(result => result.success).length;

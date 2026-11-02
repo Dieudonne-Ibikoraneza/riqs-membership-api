@@ -581,12 +581,17 @@ model FinancialTransaction {
   clearedAt            DateTime?          @map("cleared_at") @db.Timestamptz
   createdAt            DateTime?          @default(now()) @map("created_at") @db.Timestamptz
 
+  // Maintained by the payment-activity trigger. Invoice creation, payment submissions
+  // and decisions advance it; automatic fee recalculations and PDF generation do not.
+  activityAt           DateTime           @default(now()) @map("activity_at") @db.Timestamptz
+
   member      Member       @relation(fields: [memberId], references: [id], onDelete: Cascade)
   application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
 
   renewalReminders RenewalReminder[]
 
   @@unique([memberId, renewalYear])
+  @@index([activityAt(sort: Desc), id(sort: Desc)])
   @@map("financial_transactions")
 }
 

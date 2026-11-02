@@ -4,7 +4,7 @@ Standalone Node.js/Express API for authentication, membership applications, revi
 
 ## Requirements
 
-Node.js 22+, npm 10, a PostgreSQL-compatible database, Supabase credentials for storage, SMTP credentials, and Docker Engine/Compose v2 for container deployment.
+Node.js 22+, npm 10, a PostgreSQL-compatible database, MinIO or Supabase credentials for private storage, SMTP credentials, and Docker Engine/Compose v2 for container deployment.
 
 ## Local setup
 
@@ -17,7 +17,28 @@ npm run dev
 
 The API defaults to `http://localhost:5000`. Health is `GET /health`; interactive API documentation is at `/api-docs`; API routes are under `/api/v1`.
 
-Configure `PORT`, `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, and SMTP settings in `.env`. Never commit `.env`, database URLs, service-role keys, JWT secrets, or SMTP passwords.
+Configure `PORT`, `DATABASE_URL`, `JWT_SECRET`, private storage, and SMTP settings in `.env`. Never commit `.env`, database URLs, service-role keys, JWT secrets, or SMTP passwords.
+
+## Private document storage
+
+| Backend environment | Default provider | Required credentials | Bucket setting |
+| --- | --- | --- | --- |
+| `NODE_ENV=development` or unset | Supabase | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | `SUPABASE_STORAGE_BUCKET` |
+| `NODE_ENV=production` | MinIO | `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | `MINIO_BUCKET` |
+
+Set `STORAGE_PROVIDER=minio` or `STORAGE_PROVIDER=supabase` to override the default in either environment. Only the selected provider needs credentials. Both buckets default to `riqs-membership`; create the selected bucket as **private** before uploading. Supabase uses its authenticated Storage REST API with backend service-role credentials; no anonymous key or public storage policy is needed.
+
+For the production Docker Compose stack, use `MINIO_ENDPOINT=riqs-minio`, `MINIO_API_PORT=9000`, and `MINIO_USE_SSL=false` on the shared `riqs-net` network. For a backend running directly on the MinIO host, use `MINIO_ENDPOINT=127.0.0.1`. The endpoint is a hostname, without `http://` or a port. See [MinIO setup](../storage/README.md) for bucket initialization and persistent volumes. Docker Compose sets the API's `NODE_ENV=production` even if the local `.env` specifies development.
+
+Uploads, authenticated downloads, and deletes use the same selected provider. Existing object keys and MinIO metadata remain compatible. There is no automatic fallback, copying, or migration between stores: point each environment at the storage holding its files. Switching providers alone does not move existing documents.
+
+After changing environment variables, restart the API. Verify the configured provider with `npm run storage:check`. This uploads a uniquely named temporary private object, checks its bytes after download, deletes it, and confirms it is gone. It never creates membership documents, payments, or emails, and does not change bucket access policies.
+
+## Payment queue order
+
+The finance queue sorts by `activityAt` descending, then transaction ID descending for stable pagination. The database trigger advances activity when a payment is submitted/retried, its status changes, funds clear, or supporting proof changes while awaiting verification. Renewal fee recalculations, invoice PDFs, and official receipts generated after verification do not move transactions. `createdAt` remains the original invoice date. The frontend shows the activity date and time, refreshes when returning to the window, and provides a Refresh button.
+
+Apply `20261101210000_payment_queue_activity` before deploying this API version. It recovers existing activity from invoice creation, payment clearance, and attached document dates without changing payment amounts, statuses, or invoice dates. Run the database regression against a test PostgreSQL instance with `PAYMENT_QUEUE_TEST_DATABASE_URL=... node --test tests/paymentQueueActivity.integration.test.js`. It uses a separate schema inside a rolled-back transaction; the standard test run skips it when that variable is absent.
 
 ## SMTP
 
@@ -76,9 +97,13 @@ The build generates Prisma Client and compiles TypeScript into `dist/`.
 
 System Settings uses **Annual Membership Fee** for both the first year and all renewals. The legacy `first_year_fee` API property is an alias of `annual_renewal_fee`; when both are submitted the annual value wins. The legacy database column is hidden from Prisma's client and synchronized by a trigger.
 
-Readiness for a Graduate/Associate APC assessment creates one itemized **APC + Stamp Fee** invoice and emails it to the member. Both individual and bulk scheduling reject candidates until this invoice is paid and at least two membership years have cleared. Older requested assessments get their invoice on the first scheduling attempt; that attempt returns a payment-required message without assigning an assessment period. The invoice contains the destination category's APC + Stamp Fee plus any shortfall below two paid membership years, priced at the member's current category annual fee. One year paid at RWF 50,000 plus an APC + Stamp Fee of RWF 100,000 produces RWF 150,000; two years paid produces RWF 100,000. Time elapsed alone is not payment credit. Gateway-confirmed renewals count even while their CPD report awaits review; unverified manual payments must be verified before approval.
+Admin/Approver approval of a Graduate/Associate mentorship upgrade request atomically creates one itemized **APC + Stamp Fee** invoice and emails it to the member. Both individual and bulk scheduling reject candidates until this invoice is paid and at least two membership years have cleared. Older requested assessments get their invoice on the first scheduling attempt; that attempt returns a payment-required message without assigning an assessment period. The invoice contains the destination category's APC + Stamp Fee plus any shortfall below two paid membership years, priced at the member's current category annual fee. One year paid at RWF 50,000 plus an APC + Stamp Fee of RWF 100,000 produces RWF 150,000; two years paid produces RWF 100,000. Time elapsed alone is not payment credit. Gateway-confirmed renewals count even while their CPD report awaits review; unverified manual payments must be reviewed before mentorship approval. An invoice/configuration failure rolls the approval back; it cannot leave an approved mentorship without its bill.
 
-An existing open second-year renewal is folded into this invoice. Payment history and admin review show its line items. `/payments/upgrade-fee/initiate` and `/payments/upgrade-fee/status/:transactionId` support Mobile Money; manual proof must match the stored invoice total. Pre-assessment clearance marks the APC + Stamp Fee paid and preserves prepaid membership coverage, without changing the class or membership ID. Only a passed assessment and council confirmation activate the new class and ID. A zero balance satisfies the payment prerequisite automatically. Separate renewal collection is blocked while its membership year is bundled in an open upgrade invoice. Existing APC invoices issued before this migration retain their original payment terms.
+An existing open second-year renewal is folded into this invoice. Payment history and admin review show its line items. `/payments/upgrade-fee/initiate` and `/payments/upgrade-fee/status/:transactionId` support Mobile Money; manual proof must match the stored invoice total. Pre-assessment clearance marks the APC + Stamp Fee paid and preserves prepaid membership coverage, without changing the class or membership ID. Only a passed assessment and council confirmation activate the new class and ID. A zero balance satisfies the payment prerequisite automatically. Separate renewal collection is blocked while its membership year is bundled in an open upgrade invoice. Council confirmation requires the earlier invoice to be paid and never creates another APC/stamp invoice. Legacy Professional/Technologist first-year bills require reconciliation before any new collection or manual clearance; they cannot create a later stamp bill.
+
+Membership fee verification extends expiry once and class activation never overwrites it. Both manual and gateway payments preserve future/prepaid coverage. The December rule uses Kigali time.
+
+For a previously verified legacy upgrade with an expired date and an existing stamp invoice, preview `node scripts/repair-upgrade-payment.cjs --reference=<verified-reference>` and add `--apply` to perform the audited repair. It requires matching activation evidence and one passed assessment. It preserves existing amounts/statuses and pending proofs, creates no invoice, and sends no email; repeated execution is a no-op. The existing stamp invoice is linked to the assessment so paying it updates APC fee/license flags correctly.
 
 Apply `20261101140000_unified_membership_upgrade_billing` before starting the updated backend. Set the APC + Stamp Fee on each destination Professional/Technologist category; example amounts are not hardcoded. No external gateway or SMTP calls are made by the automated tests.
 

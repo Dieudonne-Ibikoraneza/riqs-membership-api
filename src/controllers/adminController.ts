@@ -1,11 +1,12 @@
 import { normalizeCategoryDescription, InvalidCategoryDescription } from '../services/categoryDescription';
-import { prepareApcBilling } from '../services/apcScheduling';
+import { paidMembershipYears } from '../services/upgradeBilling';
+import { ensureApcInvoice, notifyApcInvoice } from '../services/apcScheduling';
 import { RIQS_CONTACT } from '../config/riqs-contact';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
 import { sendMail, sendRawMail } from '../config/mailer';
-import { ApplicationStatus } from '@prisma/client';
+import { ApplicationStatus, Prisma } from '@prisma/client';
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import { v4 as uuidv4 } from 'uuid';
@@ -1069,8 +1070,26 @@ export async function getAllApc(req: AuthenticatedRequest, res: Response) {
       prisma.apcAssessment.count({ where: whereClause })
     ]);
 
+    // Read-only: expose readiness before staff attempt scheduling. Never create
+    // invoices from a list request or trust the historical stampFeePaid flag.
+    const payments = assessments.length ? await prisma.financialTransaction.findMany({
+      where: { memberId: { in: [...new Set(assessments.map(a => a.memberId))] } },
+      select: { id: true, memberId: true, upgradeAssessmentId: true, status: true, txType: true,
+        clearedAt: true, providerTransactionId: true, membershipYears: true, amount: true, currency: true }
+    }) : [];
     const formattedAssessments = assessments.map((a: any) => ({
       ...a,
+      paymentReadiness: (() => {
+        const memberPayments = payments.filter(p => p.memberId === a.memberId);
+        const invoice = memberPayments.find(p => p.upgradeAssessmentId === a.id);
+        const years = paidMembershipYears(memberPayments);
+        return { invoiceId: invoice?.id || null, status: invoice?.status || 'Not_Issued', amount: invoice?.amount ?? null,
+          currency: invoice?.currency ?? null, membershipYearsPaid: years,
+          canSchedule: invoice?.status === 'Paid' && years >= 2,
+          reason: !invoice ? 'APC invoice not issued' : invoice.status !== 'Paid' ?
+            (invoice.status === 'Pending_Verification' ? 'Payment awaiting verification' : 'APC invoice not paid') :
+            years < 2 ? 'Two membership years are not yet covered' : 'Fees cleared' };
+      })(),
       isFellow: a.member.isFellow,
       isHonorary: a.member.isHonorary,
       honors: a.member.honors || [],
@@ -2226,58 +2245,38 @@ export async function approveMentorshipUpgrade(req: AuthenticatedRequest, res: R
       return res.status(400).json({ error: `Mentorship assignment must be in Pending_Admin_Review status. Currently: ${app.mentorshipAssignment.status}` });
     }
 
-    // 1. Mark the mentorship assignment as approved
-    await prisma.mentorshipAssignment.update({
-      where: { id: app.mentorshipAssignment.id },
-      data: { status: 'Approved', adminNotes: notes || null }
-    });
-
-    if (app.mentorshipAssignment.apcReadiness === 'Not_Ready') {
-      await prisma.auditLog.create({
-        data: {
-          memberId: app.memberId,
-          actionByEmail: req.user.email,
-          actionType: 'MENTORSHIP_UPGRADE_APPROVED',
-          details: 'Mentorship upgrade approved. Ready for Associate award.'
-        }
+    // Approval and its APC invoice commit together; an unresolved membership proof
+    // must be reviewed first so approval never succeeds without an accurately priced bill.
+    const prepared = await prisma.$transaction(async tx => {
+      const claimed = await tx.mentorshipAssignment.updateMany({
+        where: { id: app.mentorshipAssignment!.id, status: 'Pending_Admin_Review' },
+        data: { status: 'Approved', adminNotes: notes || null }
       });
-
-      return res.status(200).json({
-        message: 'Mentorship upgrade approved. Candidate successfully upgraded to Associate.',
-        applicationId
-      });
-    }
-
-    // 2. Create or reuse an APC assessment record in "Requested" state for Professional upgrades
-    let apcAssessment = app.apcAssessments[0] || null;
-    if (!apcAssessment) {
-      apcAssessment = await prisma.apcAssessment.create({
-        data: {
-          memberId:      app.memberId,
-          applicationId: applicationId,
-          status:        'Requested'
-        }
-      });
-    }
-
-    await prepareApcBilling(apcAssessment.id);
-
-    // 3. Audit log
-    await prisma.auditLog.create({
-      data: {
-        memberId:        app.memberId,
-        actionByEmail:   req.user.email,
-        actionType:      'MENTORSHIP_UPGRADE_APPROVED',
-        details:         `Mentorship upgrade approved. APC assessment ${apcAssessment.id} created/reused.`
+      if (!claimed.count) throw new Error('MENTORSHIP_ALREADY_APPROVED');
+      if (app.mentorshipAssignment!.apcReadiness === 'Not_Ready') {
+        await tx.auditLog.create({ data: { memberId: app.memberId, actionByEmail: req.user!.email,
+          actionType: 'MENTORSHIP_UPGRADE_APPROVED', details: 'Mentorship approved. Ready for Associate award.' } });
+        return null;
       }
-    });
-
+      const assessment = app.apcAssessments[0] || await tx.apcAssessment.create({ data: {
+        memberId: app.memberId, applicationId, status: 'Requested'
+      } });
+      const billing = await ensureApcInvoice(tx, assessment.id);
+      await tx.auditLog.create({ data: { memberId: app.memberId, actionByEmail: req.user!.email,
+        actionType: 'MENTORSHIP_UPGRADE_APPROVED',
+        details: `Mentorship approved. APC assessment ${assessment.id}; invoice ${billing.invoice.transactionReference} issued before scheduling.` } });
+      return billing;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    if (prepared) await notifyApcInvoice(prepared);
     return res.status(200).json({
-      message:         'Mentorship upgrade approved. Candidate moved to APC queue.',
-      apcAssessmentId: apcAssessment.id,
-      applicationId
+      message: prepared ? 'Mentorship approved. The APC + Stamp Fee invoice has been issued; payment is required before scheduling.' : 'Mentorship approved. Ready for Associate award.',
+      apcAssessmentId: prepared?.assessment.id, invoiceId: prepared?.invoice.id, applicationId
     });
   } catch (error: any) {
+    if (error.message === 'UPGRADE_CURRENCY_MISMATCH') return res.status(400).json({ error: 'The source and destination membership categories must use the same currency.' });
+    if (error.message === 'MEMBERSHIP_PAYMENT_PENDING') return res.status(409).json({ error: 'A membership payment proof is awaiting verification. Review it before approving the mentorship upgrade so the APC invoice does not charge the same membership year twice.' });
+    if (error.message === 'MENTORSHIP_ALREADY_APPROVED' || ['P2002', 'P2034'].includes(error.code)) return res.status(409).json({ error: 'The mentorship or its payments changed. Refresh and try again.' });
+
     console.error('[Approve Mentorship Upgrade] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error approving mentorship upgrade.' });
   }

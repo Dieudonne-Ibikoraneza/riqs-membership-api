@@ -5,7 +5,7 @@ import { objectStorage, DEFAULT_BUCKET } from '../config/storage';
 import { v4 as uuidv4 } from 'uuid';
 import { isTeacherOwnerOfApplication } from '../utils/teacherAccess';
 
-// 1. Secure Binary Upload - Streams raw file buffer straight to private self-hosted storage
+// 1. Secure Binary Upload - Writes the raw buffer to the selected private storage provider.
 export async function uploadFile(req: AuthenticatedRequest, res: Response) {
   if (!req.file || !req.user) {
     return res.status(400).json({ error: 'Access Denied. Active session or file payload is missing.' });
@@ -64,7 +64,7 @@ export async function uploadFile(req: AuthenticatedRequest, res: Response) {
       return res.status(403).json({ error: 'This document is locked and cannot be replaced. Contact the administrator if a correction is needed.' });
     }
 
-    // B. Stream buffer directly to private self-hosted storage
+    // B. Upload to the configured private storage provider.
     const { data: storageData, error: storageError } = await objectStorage.storage
       .from(DEFAULT_BUCKET)
       .upload(filePath, file.buffer, {
@@ -213,7 +213,7 @@ export async function uploadProfilePhoto(req: AuthenticatedRequest, res: Respons
     return res.status(400).json({ error: 'Only images (JPEG/PNG/WEBP) are allowed for profile photos.' });
   }
 
-  const uniqueName = `profile_${req.user.id}_${Date.now()}_${file.originalname.replace(/\\s+/g, '_')}`;
+  const uniqueName = `profile_${req.user.id}_${Date.now()}_${file.originalname.replace(/\s+/g, '_')}`;
   const filePath = `profiles/${req.user.id}/${uniqueName}`;
 
   try {
@@ -372,7 +372,11 @@ export async function deleteFileByType(req: AuthenticatedRequest, res: Response)
     }
 
     if (doc) {
-      await objectStorage.storage.from(DEFAULT_BUCKET).remove([doc.fileUrl]);
+      const { error } = await objectStorage.storage.from(DEFAULT_BUCKET).remove([doc.fileUrl]);
+      if (error) {
+        console.error('[Storage Delete Error]:', error.message);
+        return res.status(500).json({ error: 'Unable to remove the document from private storage. Please try again.' });
+      }
       await prisma.uploadedDocument.delete({
         where: { id: doc.id }
       });

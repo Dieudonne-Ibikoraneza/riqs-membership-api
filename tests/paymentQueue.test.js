@@ -30,7 +30,7 @@ test('queue applies server pagination and the same filters to records and total'
   assert.equal(res.statusCode, 200);
   assert.equal(listQuery.skip, 15);
   assert.equal(listQuery.take, 15);
-  assert.deepEqual(listQuery.orderBy, [{ createdAt: 'desc' }, { id: 'desc' }]);
+  assert.deepEqual(listQuery.orderBy, [{ activityAt: 'desc' }, { id: 'desc' }]);
   assert.deepEqual(countQuery.where, listQuery.where);
   assert.equal(listQuery.where.status, 'Paid');
   assert.equal(listQuery.where.txType, 'Annual_Renewal');
@@ -71,5 +71,16 @@ test('queue rejects malformed pagination and filters before querying the databas
 test('queue requires authentication', async () => {
   const res = await queue({}, null);
   assert.equal(res.statusCode, 401);
+  assert.equal(listQuery, undefined);
+});
+
+test('direct transaction links look up the exact ID, including pending gateway transactions', async () => {
+  const id = '12345678-1234-1234-1234-123456789abc';
+  const res = await queue({ transactionId: id, status: 'All', limit: '1' });
+  assert.equal(res.statusCode, 200);
+  assert.equal(listQuery.where.id, id);
+  assert.equal(listQuery.where.NOT, undefined);
+  assert.deepEqual(listQuery.where, countQuery.where);
+  assert.equal((await queue({ transactionId: 'invalid' })).statusCode, 400);
   assert.equal(listQuery, undefined);
 });
