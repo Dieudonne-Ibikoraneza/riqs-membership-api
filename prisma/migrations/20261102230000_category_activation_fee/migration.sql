@@ -1,0 +1,2 @@
+ALTER TABLE financial_transactions ADD COLUMN category_activation_assessment_id UUID;
+CREATE UNIQUE INDEX financial_transactions_category_activation_assessment_id_key ON financial_transactions(category_activation_assessment_id);

@@ -1074,7 +1074,7 @@ export async function getAllApc(req: AuthenticatedRequest, res: Response) {
     // invoices from a list request or trust the historical stampFeePaid flag.
     const payments = assessments.length ? await prisma.financialTransaction.findMany({
       where: { memberId: { in: [...new Set(assessments.map(a => a.memberId))] } },
-      select: { id: true, memberId: true, upgradeAssessmentId: true, status: true, txType: true,
+      select: { id: true, memberId: true, upgradeAssessmentId: true, categoryActivationAssessmentId: true, status: true, txType: true,
         clearedAt: true, providerTransactionId: true, membershipYears: true, amount: true, currency: true }
     }) : [];
     const formattedAssessments = assessments.map((a: any) => ({
@@ -1082,8 +1082,9 @@ export async function getAllApc(req: AuthenticatedRequest, res: Response) {
       paymentReadiness: (() => {
         const memberPayments = payments.filter(p => p.memberId === a.memberId);
         const invoice = memberPayments.find(p => p.upgradeAssessmentId === a.id);
+        const categoryFee = memberPayments.find(p => p.categoryActivationAssessmentId === a.id);
         const years = paidMembershipYears(memberPayments);
-        return { invoiceId: invoice?.id || null, status: invoice?.status || 'Not_Issued', amount: invoice?.amount ?? null,
+        return { categoryAnnualFee: categoryFee ? { invoiceId: categoryFee.id, status: categoryFee.status, amount: categoryFee.amount, currency: categoryFee.currency } : null, invoiceId: invoice?.id || null, status: invoice?.status || 'Not_Issued', amount: invoice?.amount ?? null,
           currency: invoice?.currency ?? null, membershipYearsPaid: years,
           canSchedule: invoice?.status === 'Paid' && years >= 2,
           reason: !invoice ? 'APC invoice not issued' : invoice.status !== 'Paid' ?

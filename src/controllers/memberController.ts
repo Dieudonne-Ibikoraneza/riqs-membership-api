@@ -174,7 +174,7 @@ export async function verifyMember(req: Request, res: Response) {
           where: { status: 'Approved' },
           orderBy: { approvedAt: 'desc' },
           take: 1,
-          select: { practiceLocation: true, category: { select: { categoryName: true, location: true } } }
+          select: { practiceLocation: true, pendingUpgradeClass: true, category: { select: { categoryName: true, location: true } } }
         }
       }
     });
@@ -198,7 +198,7 @@ export async function verifyMember(req: Request, res: Response) {
       categoryName: app?.category?.categoryName || null,
       practiceLocation: app?.practiceLocation || app?.category?.location || null,
       countryOfOrigin: member.countryOfOrigin,
-      status: isExpired ? 'Expired' : 'Active',
+      status: app?.pendingUpgradeClass && app.pendingUpgradeClass === member.membershipClass ? 'Pending Category Annual Fee' : isExpired ? 'Expired' : 'Active',
       membershipExpiresAt: member.membershipExpiresAt,
       isFellow: member.isFellow,
       isHonorary: member.isHonorary,

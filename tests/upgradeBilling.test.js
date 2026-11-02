@@ -138,11 +138,16 @@ test('manual APC payment must match the invoice, unlocks scheduling, and waits f
   assert.equal(member.membershipClass, 'Graduate'); assert.equal(assessment.licenseIssued, undefined);
   const quoted = invoice().transactionReference;
   assert.equal((await pass()).statusCode, 200);
+  assert.equal(member.membershipClass, 'Graduate'); assert.equal(assessment.licenseIssued, false);
+  const activation = payments.find(p => p.categoryActivationAssessmentId);
+  assert.equal(activation.amount, 200000); assert.equal(activation.status, 'Unpaid');
+  assert.equal((await call(payment.submitPayment, { transactionId: activation.id, applicationId: app.id, amount: 200000, currency: 'RWF', txType: 'First_Year_Fee', paymentMethod: 'Manual_Payment', transactionReference: 'CATEGORY-PAID', receiptUrl: 'new-category-proof' })).statusCode, 201);
+  assert.equal((await call(payment.verifyPayment, { transactionId: activation.id, action: 'Paid' })).statusCode, 200);
   assert.equal(member.membershipClass, 'Professional'); assert.equal(assessment.licenseIssued, true);
   assert.equal(member.membershipExpiresAt.toISOString(), '2027-12-31T23:59:59.000Z');
   assert.equal(invoice().transactionReference, quoted); assert.equal(payments.filter(p => p.txType === 'Stamp_Fee').length, 1);
   assert.equal(emails.filter(mail => !Array.isArray(mail) && mail.subject.includes('Payment Required')).length, 1);
-  assert.ok(!emails.at(-1).html.includes('View and pay')); assert.equal(receipts.length, 1);
+  assert.ok(!emails.at(-1).html.includes('View and pay')); assert.equal(receipts.length, 2);
   assert.equal((await approveGrade()).statusCode, 409);
 });
 
@@ -153,11 +158,16 @@ test('gateway prepayment unlocks scheduling and activates Technologist only afte
   const providerId = invoice().providerTransactionId;
   await payment.resolveProcessingFeePaymentByProviderId(providerId, 'VALID');
   assert.equal(member.membershipClass, 'Associate'); assert.equal(invoice().status, 'Paid'); assert.equal(receipts.length, 1);
-  assert.equal((await pass()).statusCode, 200); assert.equal(member.membershipClass, 'Technologist');
+  assert.equal((await pass()).statusCode, 200); assert.equal(member.membershipClass, 'Associate');
+  const activation = payments.find(p => p.categoryActivationAssessmentId);
+  assert.equal((await call(payment.initiateFirstYearFeePayment, { mobilephone: '250788123456' })).statusCode, 200);
+  assert.equal(requestedAmount, 200000);
+  await payment.resolveProcessingFeePaymentByProviderId(payments.find(p => p.categoryActivationAssessmentId).providerTransactionId, 'VALID');
+  assert.equal(member.membershipClass, 'Technologist');
   const id = member.membershipId;
   await payment.resolveProcessingFeePaymentByProviderId(providerId, 'VALID');
   await payment.resolveProcessingFeePaymentByProviderId(providerId, 'FAILED');
-  assert.equal(member.membershipId, id); assert.equal(receipts.length, 1); assert.equal(payments.filter(p => p.txType === 'Stamp_Fee').length, 1);
+  assert.equal(member.membershipId, id); assert.equal(receipts.length, 2); assert.equal(payments.filter(p => p.txType === 'Stamp_Fee').length, 1);
 });
 
 test('council confirmation never creates a late APC invoice or approves unpaid fees', async () => {
@@ -193,7 +203,7 @@ test('bulk scheduling blocks unpaid candidates without sending scheduling email'
 });
 
 test('free APC still needs two paid years and never shortens future membership coverage', async () => {
-  reset('GrQST', 2, 0); member.membershipExpiresAt = new Date('2090-12-31T23:59:59Z');
+  reset('GrQST', 2, 0); target.annualRenewalFee = 0; member.membershipExpiresAt = new Date('2090-12-31T23:59:59Z');
   await approveMentorship(); assert.equal(invoice().status, 'Paid'); assert.equal(invoice().amount, 0);
   assert.equal(member.membershipExpiresAt.toISOString(), '2090-12-31T23:59:59.000Z');
   assert.equal((await pass()).statusCode, 200); assert.equal(member.membershipClass, 'Technologist');

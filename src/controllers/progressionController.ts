@@ -1,3 +1,5 @@
+import { createCategoryActivationInvoice } from '../services/categoryActivation';
+import { invoiceHtml, InvoiceItem } from '../services/upgradeBilling';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
@@ -334,6 +336,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
 
     if (newClass && !targetCategory) return res.status(400).json({ error: 'A valid destination category is required for this upgrade.' });
 
+    let activationInvoice: any = null;
     const updatedApc = await prisma.$transaction(async (tx) => {
       const live = await tx.apcAssessment.findUnique({ where: { id: assessmentId } });
       if (live?.status !== 'Pending_Approval') throw new Error('APC_ALREADY_CONFIRMED');
@@ -372,22 +375,21 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
         if (!upgradeInvoice || upgradeInvoice.memberId !== apc.memberId || upgradeInvoice.applicationId !== apc.applicationId || upgradeInvoice.status !== 'Paid' || paidMembershipYears(payments) < 2) {
           throw new Error('APC_PAYMENT_REQUIRED');
         }
-        const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
-        await tx.member.update({ where: { id: apc.memberId }, data: {
-          membershipId, membershipClass: newClass,
-          membershipExpiresAt: upgradeInvoice.membershipCoverageUntil && (!apc.member.membershipExpiresAt || upgradeInvoice.membershipCoverageUntil > apc.member.membershipExpiresAt)
-            ? upgradeInvoice.membershipCoverageUntil : apc.member.membershipExpiresAt,
-          updatedAt: new Date()
-        } });
+        activationInvoice = await createCategoryActivationInvoice(tx, assessmentId, apc.applicationId, apc.memberId, targetCategory, upgradeInvoice.membershipCoverageUntil || apc.member.membershipExpiresAt);
         await tx.application.update({ where: { id: apc.applicationId }, data: {
-          categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null,
-          pendingUpgradeCertCode: null, pendingUpgradePromoteToMentor: false
+          pendingUpgradeClass: newClass, pendingUpgradeCategoryId: targetCategory.id,
+          pendingUpgradeCertCode: newCertCode, pendingUpgradePromoteToMentor: false
         } });
-        updated = await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true, licenseIssued: true } });
-        await tx.auditLog.create({ data: {
-          memberId: apc.memberId, actionByEmail: req.user!.email, actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED',
-          details: `Council confirmed upgrade to ${newClass} (${targetCategory.categoryName}). Prepaid invoice ${upgradeInvoice.transactionReference} reused; no additional invoice issued.`
-        } });
+        const free = activationInvoice.status === 'Paid';
+        if (free) {
+          const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
+          await tx.member.update({ where: { id: apc.memberId }, data: { membershipId, membershipClass: newClass } });
+          await tx.application.update({ where: { id: apc.applicationId }, data: { categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null, pendingUpgradeCertCode: null } });
+        }
+        updated = await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true, licenseIssued: free } });
+        await tx.auditLog.create({ data: { memberId: apc.memberId, actionByEmail: req.user!.email,
+          actionType: free ? 'MEMBERSHIP_UPGRADE_ACTIVATED' : 'CATEGORY_FEE_AWAITING_PAYMENT',
+          details: `APC passed. ${targetCategory.categoryName} annual fee invoice ${activationInvoice.transactionReference}; credentials ${free ? 'activated' : 'held until payment verification'}.` } });
       }
       return updated;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
@@ -402,7 +404,8 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
           <p>The results for your recent APC board assessment have been finalized and confirmed.</p>
           <p><strong>Final Outcome:</strong> ${mappedStatus}</p>
           ${apc.proposedScorePercentage ? `<p><strong>Score:</strong> ${apc.proposedScorePercentage}%</p>` : ''}
-          ${newClass && targetCategory ? `<p style="color: #059669; font-weight: bold;">Congratulations! Your upgrade to ${newClass} (${targetCategory.categoryName}) is active. Your APC invoice is cleared and your new credentials are available in the portal.</p>` : ''}
+          ${newClass && targetCategory ? `<p style="color: #059669; font-weight: bold;">Congratulations! You passed APC for ${newClass} (${targetCategory.categoryName}). Your APC fee is cleared. ${activationInvoice?.status === 'Paid' ? 'Your new credentials are active.' : 'Please pay the new category annual membership fee below. Your new membership ID and credentials remain locked until payment is verified.'}</p>` : ''}
+          ${activationInvoice && activationInvoice.status !== 'Paid' ? invoiceHtml(activationInvoice.transactionReference, activationInvoice.currency, activationInvoice.invoiceItems as InvoiceItem[]) : ''}
           <p>Please log in to your RIQS dashboard to view any specific feedback or notes from your examiners.</p>
           <br/>
           <p>Best regards,</p>

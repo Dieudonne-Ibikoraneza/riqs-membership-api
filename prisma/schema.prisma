@@ -569,6 +569,7 @@ model FinancialTransaction {
   invoiceItems         Json?              @map("invoice_items")
   membershipYears      Int?               @map("membership_years")
   membershipCoverageUntil DateTime?       @map("membership_coverage_until") @db.Timestamptz
+  categoryActivationAssessmentId String? @unique @map("category_activation_assessment_id") @db.Uuid
   upgradeAssessmentId  String?            @unique @map("upgrade_assessment_id") @db.Uuid
   renewalYear          Int?               @map("renewal_year")
   renewalDueAt         DateTime?          @map("renewal_due_at") @db.Timestamptz

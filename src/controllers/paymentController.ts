@@ -63,10 +63,10 @@ export async function submitPayment(req: AuthenticatedRequest, res: Response) {
       return res.status(400).json({ error: 'No outstanding invoice found.' });
     }
     if (existingTx?.upgradeAssessmentId && existingTx.renewalBaseAmount != null) existingTx = await prisma.$transaction(tx => refreshRenewalInvoice(tx, existingTx!, new Date()), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    if (existingTx && (existingTx.upgradeAssessmentId || renewalInvoice) && (Number(amount) !== Number(existingTx.amount) || currency !== existingTx.currency)) {
+    if (existingTx && (existingTx.categoryActivationAssessmentId || existingTx.upgradeAssessmentId || renewalInvoice) && (Number(amount) !== Number(existingTx.amount) || currency !== existingTx.currency)) {
       return res.status(400).json({ error: 'The amount and currency must match your invoice, including any late renewal fee. Refresh your payment page for the current amount.' });
     }
-    if (txType === 'First_Year_Fee' && existingTx?.applicationId) {
+    if (txType === 'First_Year_Fee' && !existingTx?.categoryActivationAssessmentId && existingTx?.applicationId) {
       const pending = await prisma.application.findUnique({ where: { id: existingTx.applicationId } });
       if (['Professional', 'Technologist'].includes(pending?.pendingUpgradeClass || '')) return res.status(409).json({ error: 'This older upgrade invoice needs review by the Secretariat. Please use the APC + Stamp Fee invoice.', code: 'LEGACY_UPGRADE_INVOICE' });
     }
@@ -194,6 +194,10 @@ export async function verifyPayment(req: AuthenticatedRequest, res: Response) {
       return res.status(400).json({ error: 'Mobile Money payments are verified automatically by the payment gateway and cannot be manually cleared.' });
     }
 
+    if (action === 'Paid' && existingTransaction.categoryActivationAssessmentId) {
+      const transaction = await settleCategoryActivation(transactionId, req.user.email);
+      return res.status(200).json({ message: 'New category annual fee verified. Membership credentials activated.', transaction });
+    }
     const isFirstYearFee = existingTransaction.txType === 'First_Year_Fee';
     const isApcUpgradeFee = existingTransaction.txType === 'Stamp_Fee' && !!existingTransaction.upgradeAssessmentId;
     if (action === 'Paid' && isApcUpgradeFee) {
@@ -763,6 +767,30 @@ async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: 
   return result.invoice;
 }
 
+async function settleCategoryActivation(transactionId: string, verifiedByEmail?: string) {
+  const result = await prisma.$transaction(async tx => {
+    const invoice = await tx.financialTransaction.findUniqueOrThrow({ where: { id: transactionId }, include: { member: true, application: true } });
+    if (invoice.status === 'Paid') return { invoice, settled: false };
+    if (invoice.status !== 'Pending_Verification' || !invoice.categoryActivationAssessmentId || !invoice.application) throw new Error('Category annual fee is not awaiting verification.');
+    const assessment = await tx.apcAssessment.findUnique({ where: { id: invoice.categoryActivationAssessmentId } });
+    const apcInvoice = await tx.financialTransaction.findFirst({ where: { upgradeAssessmentId: invoice.categoryActivationAssessmentId, status: 'Paid' } });
+    const app = invoice.application;
+    if (!assessment || assessment.status !== 'Passed' || assessment.memberId !== invoice.memberId || assessment.applicationId !== app.id || !apcInvoice || !app.pendingUpgradeClass || !app.pendingUpgradeCategoryId || !app.pendingUpgradeCertCode) throw new Error('The passed APC and approved category could not be verified.');
+    const membershipId = invoice.member.membershipClass === app.pendingUpgradeClass ? invoice.member.membershipId! : await nextMembershipId(`RIQS-${new Date().getFullYear()}-${app.pendingUpgradeCertCode}-`, tx);
+    await tx.member.update({ where: { id: invoice.memberId }, data: {
+      membershipId, membershipClass: app.pendingUpgradeClass,
+      membershipExpiresAt: membershipPaymentExpiry(invoice.member.membershipExpiresAt, invoice.membershipCoverageUntil), updatedAt: new Date()
+    } });
+    await tx.application.update({ where: { id: app.id }, data: { categoryId: app.pendingUpgradeCategoryId, pendingUpgradeClass: null, pendingUpgradeCategoryId: null, pendingUpgradeCertCode: null, pendingUpgradePromoteToMentor: false } });
+    await tx.apcAssessment.update({ where: { id: assessment.id }, data: { licenseIssued: true } });
+    const paid = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { status: 'Paid', clearedAt: new Date(), rejectionReason: null, ...(verifiedByEmail ? { verifiedByEmail } : {}) } });
+    await tx.auditLog.create({ data: { memberId: invoice.memberId, actionByEmail: verifiedByEmail || 'system@riqs.rw', actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED', details: `New category annual fee ${invoice.transactionReference} verified; credentials ${membershipId} activated.` } });
+    return { invoice: paid, settled: true };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000 });
+  if (result.settled) { try { await issuePaymentReceipt(result.invoice.id); } catch (error) { console.error('[Category activation] Receipt delivery failed'); } }
+  return result.invoice;
+}
+
 // Shared by the callback receiver and the status-poll fallbacks above: applies a final
 // gateway status (Success/Failed, as reported by the gateway) to a Pending_Verification
 // transaction, and applies whatever side effect that fee type needs once cleared —
@@ -791,6 +819,10 @@ export async function applyGatewayFeeResult(
     return prisma.financialTransaction.findUniqueOrThrow({ where: { id: transaction.id } });
   }
 
+  if (isSuccess && transaction.txType === 'First_Year_Fee') {
+    const current = await prisma.financialTransaction.findUnique({ where: { id: transaction.id } });
+    if (current?.categoryActivationAssessmentId) return settleCategoryActivation(transaction.id);
+  }
   if (isSuccess && transaction.txType === 'Stamp_Fee') {
     return settleApcUpgradePayment(transaction.id);
   }
@@ -1167,7 +1199,7 @@ async function initiateOutstandingFeePayment(req: AuthenticatedRequest, res: Res
 
     if (txType === 'Stamp_Fee' && outstandingFee.renewalBaseAmount != null) outstandingFee = await prisma.$transaction(tx => refreshRenewalInvoice(tx, outstandingFee!, new Date()), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     if (txType === 'Stamp_Fee' && outstandingFee.currency !== 'RWF') return res.status(400).json({ error: 'Please use bank transfer for this invoice currency.' });
-    if (txType === 'First_Year_Fee' && outstandingFee.applicationId) {
+    if (txType === 'First_Year_Fee' && !outstandingFee.categoryActivationAssessmentId && outstandingFee.applicationId) {
       const pending = await prisma.application.findUnique({ where: { id: outstandingFee.applicationId } });
       if (['Professional', 'Technologist'].includes(pending?.pendingUpgradeClass || '')) {
         return res.status(409).json({ error: 'This older upgrade invoice needs review by the Secretariat. Please use the APC + Stamp Fee invoice.', code: 'LEGACY_UPGRADE_INVOICE' });
