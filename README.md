@@ -181,3 +181,13 @@ The application category selector displays the exact `category_name` returned by
 Administrators can create or edit every category's formatted `description` in System Settings. The editor supports headings, bold, italic, underline, strikethrough, bullet and numbered lists, alignment, quotes and links, with an applicant preview. Descriptions are stored in the backend and rendered beside the selected category in the application form. Scripts, embedded resources, event handlers, unsupported CSS and unsafe URL schemes are removed on save and again in the browser; links open with `noopener noreferrer`.
 
 Apply `20261101190000_category_descriptions` before starting this version. It supplies editable initial guidance for all existing categories, including firms, foreign categories and custom categories. Seed reruns only supply descriptions for newly created categories and preserve administrator edits to existing descriptions. Descriptions may be cleared intentionally.
+
+## Development authentication
+
+With `NODE_ENV=development`, registration, login, password reset and OTP resend store `123456` and skip OTP email delivery. Password checks, account-access restrictions, OTP expiry and one-time consumption remain enforced. Production, test, and an unset `NODE_ENV` generate random six-digit codes and send normal emails. The legacy `ENABLE_TEST_EMAIL_BYPASS` flag no longer enables predictable codes. Restart the backend after changing `NODE_ENV`.
+
+## Certificate signatories
+
+Admins can edit the Chairman and Registrar under **System Settings → Certificate Signatories**. Each role has a name and optional PNG/JPEG signature (maximum 2MB); transparent PNGs work best. Uploads use the configured private MinIO/Supabase store, and changes are audited. Members receive embedded image data for certificate preview, PDF export and printing; each signature sits directly above its name. Removing a signature takes effect when that role is saved. Existing downloaded PDFs remain unchanged; newly generated certificates/licenses use current signatories.
+
+Apply `20261102120000_certificate_signatories` before starting this version. It seeds the existing certificate names without inventing signatures. The read endpoint requires authentication; updates require Admin. A storage failure prevents export rather than silently omitting an expected signature.

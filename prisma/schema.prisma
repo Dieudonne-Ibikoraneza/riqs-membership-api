@@ -686,3 +686,12 @@ model RenewalReminder {
   @@unique([transactionId, stage])
   @@map("renewal_reminders")
 }
+
+model CertificateSignatory {
+  role          String   @id @db.VarChar(20)
+  name          String   @db.VarChar(150)
+  signaturePath String?  @map("signature_path")
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("certificate_signatories")
+}

@@ -5,23 +5,13 @@ import { prisma } from '../config/db';
 import { accountAccessError } from '../services/accountAccess';
 import { sendMail } from '../config/mailer';
 import { v4 as uuidv4 } from 'uuid';
+import { developmentOtpEnabled, generateAuthOtp } from '../services/authOtp';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-key';
 const JWT_EXPIRES_IN = '24h';
 
-// Dev convenience only: a fixed list of test accounts gets a predictable OTP (123456) and
-// skips real email delivery, so local testing doesn't depend on SMTP working. Gated behind
-// an explicit opt-in env var (default OFF) rather than being unconditionally in the code, so
-// the exact same source runs in every environment — production's .env simply never sets this,
-// instead of carrying a separate uncommitted local edit that diverges and fights every
-// git pull/push with merge conflicts.
-const TEST_EMAIL_BYPASS_ENABLED = process.env.ENABLE_TEST_EMAIL_BYPASS === 'true';
-const TEST_EMAILS = ['reviewer@riqs.com', 'approver@riqs.com', 'admin@riqs.com', 'teacher@riqs.com', 'mentor@riqs.com', 'reviewer2@riqs.com', 'reviewer3@riqs.com', 'assistant@riqs.com'];
-
-function isTestEmailBypass(email: string): boolean {
-  return TEST_EMAIL_BYPASS_ENABLED && TEST_EMAILS.includes(email.toLowerCase());
-}
-
+// Development uses the same predictable code for every account and skips OTP email.
+// Production and an unset NODE_ENV always generate a fresh code.
 // Register a new user
 export async function register(req: Request, res: Response) {
   const { email, password, fullName, phoneNumber, dob, nationality, gender, residencyAddress } = req.body;
@@ -47,7 +37,7 @@ export async function register(req: Request, res: Response) {
     const passwordHash = await bcrypt.hash(password, saltRounds);
 
     // Generate a 6-digit OTP
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const otpCode = generateAuthOtp();
     const otpExpiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
 
     const id = uuidv4();
@@ -72,7 +62,7 @@ export async function register(req: Request, res: Response) {
 
     // Send OTP verification email
     try {
-      await sendMail(email, "otpVerification", { name: fullName, otpCode });
+      if (!developmentOtpEnabled()) await sendMail(email, "otpVerification", { name: fullName, otpCode });
     } catch (mailErr: any) {
       console.warn('[Auth Controller Register] OTP email failed to send:', mailErr.message);
     }
@@ -191,10 +181,10 @@ export async function login(req: Request, res: Response) {
       });
     }
 
-    const isTestEmail = isTestEmailBypass(email);
+    const isDevelopment = developmentOtpEnabled();
 
     // Generate 2FA OTP
-    const otp = isTestEmail ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = generateAuthOtp();
     const otpExpiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 mins
 
     const updatedMember = await prisma.member.update({
@@ -203,7 +193,7 @@ export async function login(req: Request, res: Response) {
     });
 
     // Send OTP email
-    if (!isTestEmail) {
+    if (!isDevelopment) {
       try {
         await sendMail(email, "otpVerification", { name: member.fullName, otpCode: otp });
       } catch (mailErr: any) {
@@ -230,9 +220,9 @@ export async function forgotPassword(req: Request, res: Response) {
     const member = await prisma.member.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
     if (!member) return res.status(404).json({ error: 'We could not find an account associated with this email address. Please check for typos or create a new account instead.' });
 
-    const isTestEmail = isTestEmailBypass(email);
+    const isDevelopment = developmentOtpEnabled();
 
-    const otpCode = isTestEmail ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    const otpCode = generateAuthOtp();
     const otpExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
 
     await prisma.member.update({
@@ -240,7 +230,7 @@ export async function forgotPassword(req: Request, res: Response) {
       data: { resetPasswordOtp: otpCode, resetPasswordExpires: otpExpiresAt }
     });
 
-    if (!isTestEmail) {
+    if (!isDevelopment) {
       await sendMail(email, "passwordReset", { name: member.fullName, otpCode });
     }
 
@@ -304,8 +294,8 @@ export async function resendOtp(req: Request, res: Response) {
       return res.status(404).json({ error: 'User not found.' });
     }
 
-    const isTestEmail = isTestEmailBypass(email);
-    const newOtpCode = isTestEmail ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    const isDevelopment = developmentOtpEnabled();
+    const newOtpCode = generateAuthOtp();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 mins
 
     if (type === 'verification') {
@@ -314,7 +304,7 @@ export async function resendOtp(req: Request, res: Response) {
         data: { otpCode: newOtpCode, otpExpiresAt: expiresAt }
       });
 
-      if (!isTestEmail) {
+      if (!isDevelopment) {
         try {
           await sendMail(email, "otpVerification", { name: member.fullName, otpCode: newOtpCode });
         } catch (mailErr: any) {
@@ -327,7 +317,7 @@ export async function resendOtp(req: Request, res: Response) {
         data: { resetPasswordOtp: newOtpCode, resetPasswordExpires: expiresAt }
       });
 
-      if (!isTestEmail) {
+      if (!isDevelopment) {
         try {
           await sendMail(email, "passwordReset", { name: member.fullName, otpCode: newOtpCode });
         } catch (mailErr: any) {

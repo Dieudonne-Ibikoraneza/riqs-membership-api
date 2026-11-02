@@ -1,3 +1,4 @@
+import { getCertificateSignatories, updateCertificateSignatory } from '../controllers/certificateSignatoryController';
 import { Router } from 'express';
 import multer from 'multer';
 import { requireAuth } from '../middleware/auth';
@@ -32,6 +33,11 @@ import {
 import { bulkImportMembers } from '../controllers/memberImportController';
 
 const router = Router();
+const signatureUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 3 } }).single('file');
+router.get('/system/certificate-signatories', requireAuth, getCertificateSignatories);
+router.put('/system/certificate-signatories/:role', requireAuth, requireRoles(['admin']), uploadRateLimiter, (req, res, next) => {
+  signatureUpload(req, res, error => error ? res.status(400).json({ error: 'Upload one PNG or JPEG signature of at most 2MB.' }) : next());
+}, updateCertificateSignatory);
 
 /**
  * @openapi
