@@ -11,7 +11,7 @@ const submitLogSchema = z.object({
   period: z.string().min(1)
 });
 
-// Mentorship progression (logbook entries, annual reports, upgrade requests) is only for a
+// Mentorship progression (logbook entries, CPD activities, upgrade requests) is only for a
 // member whose application is actually Approved AND whose first-year membership fee is
 // cleared — otherwise they can progress through the whole mentorship process for a class
 // they've never actually activated. Mirrors the same isFirstYearFeeCleared fallback used on
@@ -161,7 +161,7 @@ export const uploadAnnualReport = async (req: AuthenticatedRequest, res: Respons
     const data = uploadReportSchema.parse(req.body);
 
     // Previously missing entirely on this endpoint — any authenticated member could attach an
-    // annual report to someone else's application by supplying their applicationId, since
+    // CPD activities to someone else's application by supplying their applicationId, since
     // nothing checked ownership at all here (unlike submitLogbookEntry's `app.memberId` check).
     const eligibility = await assertMentorshipEligible(data.applicationId, req.user.id);
     if (!eligibility.ok) {
@@ -169,7 +169,7 @@ export const uploadAnnualReport = async (req: AuthenticatedRequest, res: Respons
     }
 
     const file = req.file;
-    const uniqueName = `annual_report_year_${data.year}_${Date.now()}_${file.originalname.replace(/\s+/g, "_")}`;
+    const uniqueName = `cpd_activities_year_${data.year}_${Date.now()}_${file.originalname.replace(/\s+/g, "_")}`;
     const filePath = `applications/${data.applicationId}/${uniqueName}`;
 
     const { error: storageError } = await objectStorage.storage
@@ -190,8 +190,8 @@ export const uploadAnnualReport = async (req: AuthenticatedRequest, res: Respons
 
     res.json(updated);
   } catch (error) {
-    console.error("Error uploading annual report:", error);
-    res.status(500).json({ error: "Failed to upload report" });
+    console.error("Error uploading CPD activities:", error);
+    res.status(500).json({ error: "Failed to upload CPD activities" });
   }
 };
 
