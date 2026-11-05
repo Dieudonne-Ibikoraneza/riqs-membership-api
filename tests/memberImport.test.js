@@ -87,3 +87,10 @@ test('audit failure rolls back account creation before any welcome email', async
     assert.equal(mails.length, 0);
   } finally { failAudit = false; }
 });
+
+test('server derives expiry from this import year rather than registration year or client expiry', async () => {
+  const res = await submit({ rows: [row({ registrationYear: 2015, membershipExpiresAt: '2016-12-31' }), row({ email: 'other@example.com', membershipExpiresAt: undefined })] });
+  assert.equal(res.body.summary.created, 2);
+  const year = new Date(Date.now() + 2 * 60 * 60 * 1000).getUTCFullYear();
+  assert.ok(created.every(member => member.membershipExpiresAt.toISOString() === `${year}-12-31T21:59:59.999Z`));
+});

@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { addMembershipYears } from './membershipExpiry';
 import { renewalCycle, lateFee, lateMonths } from './renewalPolicy';
 
 export type InvoiceItem = { description: string; quantity: number; unitAmount: number; amount: number };
@@ -70,12 +71,9 @@ export async function createUpgradeInvoice(
   const penalty = lateFee(base, months).penalty;
   if (months) items.push({ description: `Late renewal fee (5% × ${months} overdue month${months === 1 ? '' : 's'})`, quantity: months, unitAmount: base * 0.05, amount: Number(penalty) });
   const amount = items.reduce((sum, item) => sum + item.amount, 0);
-  const firstPayment = payments.filter(p => p.txType === 'First_Year_Fee' && p.status === 'Paid')
-    .sort((a, b) => (a.clearedAt?.getTime() ?? 0) - (b.clearedAt?.getTime() ?? 0))[0];
-  // Memberships use calendar years. Prepaying year two must survive activation of the upgrade.
-  const firstYear = (firstPayment?.clearedAt ?? firstPayment?.createdAt ?? new Date()).getUTCFullYear();
+  // Every membership year in this bundle extends the existing paid anniversary.
   const coverageUntil = missingYears > 0
-    ? new Date(Math.max(membershipExpiresAt?.getTime() ?? 0, Date.UTC(firstYear + 1, 11, 31, 23, 59, 59), cycle?.coverageUntil.getTime() ?? 0, openRenewal?.membershipCoverageUntil?.getTime() ?? 0))
+    ? addMembershipYears(membershipExpiresAt ?? new Date(), missingYears)
     : membershipExpiresAt;
   const data = {
     memberId: application.memberId,

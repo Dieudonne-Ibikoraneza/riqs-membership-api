@@ -1,3 +1,4 @@
+import { importMembershipExpiry } from '../services/importMembershipExpiry';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
@@ -25,7 +26,7 @@ const importRowSchema = z.object({
   categoryCode: z.string().trim().min(1),
   membershipIdOverride: z.string().optional().nullable(),
   registrationYear: z.number().int().min(1000).max(9999),
-  membershipExpiresAt: z.string().date(),
+  membershipExpiresAt: z.string().date().optional(),
 });
 
 const importRequestSchema = z.object({
@@ -46,7 +47,7 @@ interface ImportRowResult {
   reason?: string;
 }
 
-async function importOneRow(row: ImportRow, actionByEmail: string): Promise<ImportRowResult> {
+async function importOneRow(row: ImportRow, actionByEmail: string, importedAt: Date): Promise<ImportRowResult> {
   const base = { rowIndex: -1, fullName: row.fullName, email: row.email };
 
   try {
@@ -80,7 +81,7 @@ async function importOneRow(row: ImportRow, actionByEmail: string): Promise<Impo
     const tempPassword = crypto.randomBytes(4).toString('hex');
     const passwordHash = await bcrypt.hash(tempPassword, 10);
     const approvedAt = new Date(`${row.registrationYear}-01-01T00:00:00.000Z`);
-    const membershipExpiresAt = new Date(row.membershipExpiresAt);
+    const membershipExpiresAt = importMembershipExpiry(importedAt);
     const transactionReference = `IMPORT-${membershipId}`;
 
     const member = await prisma.$transaction(async (tx) => {
@@ -200,6 +201,7 @@ export async function bulkImportMembers(req: AuthenticatedRequest, res: Response
   }
 
   const { rows } = parsed.data;
+  const importedAt = new Date();
   const results: ImportRowResult[] = [];
 
   for (let i = 0; i < rows.length; i++) {
@@ -216,7 +218,7 @@ export async function bulkImportMembers(req: AuthenticatedRequest, res: Response
       });
       continue;
     }
-    const result = await importOneRow(row.data, req.user.email);
+    const result = await importOneRow(row.data, req.user.email, importedAt);
     result.rowIndex = i;
     result.rawSourceRow = row.data.rawSourceRow;
     results.push(result);

@@ -375,7 +375,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
         if (!upgradeInvoice || upgradeInvoice.memberId !== apc.memberId || upgradeInvoice.applicationId !== apc.applicationId || upgradeInvoice.status !== 'Paid' || paidMembershipYears(payments) < 2) {
           throw new Error('APC_PAYMENT_REQUIRED');
         }
-        activationInvoice = await createCategoryActivationInvoice(tx, assessmentId, apc.applicationId, apc.memberId, targetCategory, upgradeInvoice.membershipCoverageUntil || apc.member.membershipExpiresAt);
+        activationInvoice = await createCategoryActivationInvoice(tx, assessmentId, apc.applicationId, apc.memberId, targetCategory, apc.member.membershipExpiresAt || upgradeInvoice.membershipCoverageUntil);
         await tx.application.update({ where: { id: apc.applicationId }, data: {
           pendingUpgradeClass: newClass, pendingUpgradeCategoryId: targetCategory.id,
           pendingUpgradeCertCode: newCertCode, pendingUpgradePromoteToMentor: false
@@ -383,7 +383,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
         const free = activationInvoice.status === 'Paid';
         if (free) {
           const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
-          await tx.member.update({ where: { id: apc.memberId }, data: { membershipId, membershipClass: newClass } });
+          await tx.member.update({ where: { id: apc.memberId }, data: { membershipId, membershipClass: newClass, membershipExpiresAt: activationInvoice.membershipCoverageUntil } });
           await tx.application.update({ where: { id: apc.applicationId }, data: { categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null, pendingUpgradeCertCode: null } });
         }
         updated = await tx.apcAssessment.update({ where: { id: assessmentId }, data: { stampFeePaid: true, licenseIssued: free } });

@@ -1,13 +1,19 @@
-/** A payment may extend coverage, but activation of a class must never shorten it. */
+/** Shift a coverage date by whole years, clamping leap day to February 28. */
+export function addMembershipYears(date: Date, years = 1): Date {
+  const offset = 2 * 60 * 60 * 1000;
+  const result = new Date(date.getTime() + offset);
+  const month = result.getUTCMonth();
+  result.setUTCFullYear(result.getUTCFullYear() + years);
+  if (result.getUTCMonth() !== month) result.setUTCDate(0);
+  return new Date(result.getTime() - offset);
+}
+
+/** Quoted coverage is authoritative; a membership payment buys one additional year. */
 export function membershipPaymentExpiry(
   current: Date | null,
   coverage: Date | null | undefined,
-  paidAt = new Date()
+  approvedAt = new Date()
 ): Date {
-  // Kigali has a fixed UTC+02 offset. The December joining rule must not depend
-  // on the server's timezone, and applies to existing members paying a class fee too.
-  const local = new Date(paidAt.getTime() + 2 * 60 * 60 * 1000);
-  const year = local.getUTCFullYear() + (local.getUTCMonth() === 11 ? 1 : 0);
-  const purchased = coverage ?? new Date(Date.UTC(year, 11, 31, 23, 59, 59));
+  const purchased = coverage ?? addMembershipYears(current ?? approvedAt);
   return current && current > purchased ? current : purchased;
 }

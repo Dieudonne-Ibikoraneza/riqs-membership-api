@@ -66,7 +66,7 @@ const admin = require('../src/controllers/adminController.ts');
 const response = () => ({ status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } });
 async function call(handler, body, user = { id: 'member-1', email: 'admin@example.com', role: 'Admin' }) { const res = response(); await handler({ user, body }, res); return res; }
 function reset(source = 'GrQS', years = 1, stamp = 100000) {
-  member = { id: 'member-1', fullName: 'Test Member', email: 'test@example.com', membershipId: 'RIQS-2026-GrQS-0001', membershipClass: source.startsWith('As') ? 'Associate' : 'Graduate', membershipExpiresAt: new Date(`202${years > 1 ? 7 : 6}-12-31T23:59:59Z`) };
+  member = { id: 'member-1', fullName: 'Test Member', email: 'test@example.com', membershipId: 'RIQS-2026-GrQS-0001', membershipClass: source.startsWith('As') ? 'Associate' : 'Graduate', membershipExpiresAt: new Date(`202${years > 1 ? 7 : 6}-11-04T08:00:00Z`) };
   category = { id: 'source', categoryCode: source, categoryName: 'Current Category', location: 'Rwandan', annualRenewalFee: 50000, currency: 'RWF' };
   target = { id: 'target', categoryCode: source.endsWith('QST') ? 'TcQS' : 'PrQS', categoryName: 'Destination Category', annualRenewalFee: 200000, stampFee: stamp, currency: 'RWF' };
   app = { id: 'app-1', memberId: member.id, categoryId: category.id, status: 'Approved', pendingUpgradeClass: null };
@@ -99,7 +99,7 @@ test('mentorship approval issues and emails the 150K invoice before scheduling, 
   assert.equal(mentorship.status, 'Approved'); assert.equal(assessment.status, 'Requested');
   assert.equal(invoice().amount, 150000);
   assert.deepEqual(invoice().invoiceItems.map(i => [i.description, i.amount]), [['Second year membership fee', 50000], ['APC + Stamp Fee', 100000]]);
-  assert.equal(invoice().membershipCoverageUntil.toISOString(), '2027-12-31T23:59:59.000Z');
+  assert.equal(invoice().membershipCoverageUntil.toISOString(), '2027-11-04T08:00:00.000Z');
   assert.equal(member.membershipClass, 'Graduate'); assert.equal(app.pendingUpgradeClass, null);
   assert.equal(emails.length, 1); assert.match(emails[0].html, /150,000/);
   assert.equal((await approveMentorship()).statusCode, 400);
@@ -140,11 +140,12 @@ test('manual APC payment must match the invoice, unlocks scheduling, and waits f
   assert.equal((await pass()).statusCode, 200);
   assert.equal(member.membershipClass, 'Graduate'); assert.equal(assessment.licenseIssued, false);
   const activation = payments.find(p => p.categoryActivationAssessmentId);
+  assert.equal(payments.filter(p => p.txType === 'Annual_Renewal' && p.status === 'Unpaid').length, 0);
   assert.equal(activation.amount, 200000); assert.equal(activation.status, 'Unpaid');
   assert.equal((await call(payment.submitPayment, { transactionId: activation.id, applicationId: app.id, amount: 200000, currency: 'RWF', txType: 'First_Year_Fee', paymentMethod: 'Manual_Payment', transactionReference: 'CATEGORY-PAID', receiptUrl: 'new-category-proof' })).statusCode, 201);
   assert.equal((await call(payment.verifyPayment, { transactionId: activation.id, action: 'Paid' })).statusCode, 200);
   assert.equal(member.membershipClass, 'Professional'); assert.equal(assessment.licenseIssued, true);
-  assert.equal(member.membershipExpiresAt.toISOString(), '2027-12-31T23:59:59.000Z');
+  assert.equal(member.membershipExpiresAt.toISOString(), '2028-11-04T08:00:00.000Z');
   assert.equal(invoice().transactionReference, quoted); assert.equal(payments.filter(p => p.txType === 'Stamp_Fee').length, 1);
   assert.equal(emails.filter(mail => !Array.isArray(mail) && mail.subject.includes('Payment Required')).length, 1);
   assert.ok(!emails.at(-1).html.includes('View and pay')); assert.equal(receipts.length, 2);
@@ -164,6 +165,10 @@ test('gateway prepayment unlocks scheduling and activates Technologist only afte
   assert.equal(requestedAmount, 200000);
   await payment.resolveProcessingFeePaymentByProviderId(payments.find(p => p.categoryActivationAssessmentId).providerTransactionId, 'VALID');
   assert.equal(member.membershipClass, 'Technologist');
+  const expiry = member.membershipExpiresAt.toISOString();
+  assert.equal(expiry, '2028-11-04T08:00:00.000Z');
+  await payment.resolveProcessingFeePaymentByProviderId(payments.find(p => p.categoryActivationAssessmentId).providerTransactionId, 'VALID');
+  assert.equal(member.membershipExpiresAt.toISOString(), expiry);
   const id = member.membershipId;
   await payment.resolveProcessingFeePaymentByProviderId(providerId, 'VALID');
   await payment.resolveProcessingFeePaymentByProviderId(providerId, 'FAILED');

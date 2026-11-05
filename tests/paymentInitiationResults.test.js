@@ -19,6 +19,7 @@ const prisma = {
   application: { findFirst: async () => application, findUnique: async () => application },
   financialTransaction: {
     findFirst: async ({ where }) => {
+      if (where.categoryActivationAssessmentId?.not === null && !tx?.categoryActivationAssessmentId) return null;
       if (where.upgradeAssessmentId?.not === null && !tx?.upgradeAssessmentId) return null;
       if (where.renewalYear != null && where.renewalYear !== tx?.renewalYear) return null;
       const states = where.status?.in || [where.status];

@@ -90,7 +90,7 @@ test('all maintenance runs twice per day at midnight and noon Kigali time', () =
 });
 
 test('October/November/December issue at most three reminders and reuse one invoice across all runs', async () => {
-  reset(); await billing.runRenewalChecks(at('2026-09-29T22:00:00Z')); assert.equal(invoices.length, 0);
+  reset(); await billing.runRenewalChecks(at('2026-09-29T22:00:00Z')); assert.equal(invoices.length, 1); assert.equal(mails.length, 0);
   for (const date of ['2026-09-30T22:00:00Z', '2026-10-01T10:00:00Z', '2026-10-31T22:00:00Z', '2026-11-01T10:00:00Z', '2026-11-30T22:00:00Z', '2026-12-01T10:00:00Z']) await billing.runRenewalChecks(at(date));
   assert.equal(invoices.length, 1); assert.equal(invoices[0].renewalYear, 2027); assert.equal(invoices[0].amount, 50000);
   assert.equal(mails.length, 3); assert.deepEqual(notices.map(n => n.stage), [3, 2, 1]);
@@ -213,4 +213,75 @@ test('late fees on APC-bundled membership apply only to its membership portion',
   invoices.push({ id: 'apc-bundle', memberId: 'member-1', applicationId: application.id, txType: 'Stamp_Fee', upgradeAssessmentId: 'apc-1', membershipYears: 1, status: 'Unpaid', amount: 150000, currency: 'RWF', renewalYear: 2026, renewalDueAt: at('2025-12-31T22:00:00Z'), renewalBaseAmount: 50000, lateFeeMonths: 0, lateFeeAmount: 0, invoiceItems: [{ description: 'Second year membership fee', quantity: 1, unitAmount: 50000, amount: 50000 }, { description: 'APC + Stamp Fee', quantity: 1, unitAmount: 100000, amount: 100000 }] });
   await billing.runRenewalChecks(at('2026-02-01T10:00:00Z'));
   assert.equal(invoices.length, 1); assert.equal(invoices[0].amount, 155000); assert.equal(invoices[0].lateFeeAmount, 5000);
+});
+
+
+test('anniversary renewal reminders, coverage, penalties and deactivation follow November expiry', () => {
+  const cycle = policy.renewalCycle(at('2027-11-04T08:00:00Z'));
+  assert.equal(cycle.coverageUntil.toISOString(), '2028-11-04T08:00:00.000Z');
+  assert.equal(cycle.noticeStart.toISOString(), '2027-08-04T08:00:00.000Z');
+  assert.equal(policy.reminderStage(cycle.dueAt, at('2027-08-04T07:59:59Z')), null);
+  assert.equal(policy.reminderStage(cycle.dueAt, at('2027-08-04T08:00:00Z')), 3);
+  assert.equal(policy.reminderStage(cycle.dueAt, at('2027-09-04T08:00:00Z')), 2);
+  assert.equal(policy.reminderStage(cycle.dueAt, at('2027-10-04T08:00:00Z')), 1);
+  assert.equal(policy.lateMonths(cycle.dueAt, at('2027-12-04T07:59:59Z')), 1);
+  assert.equal(policy.lateMonths(cycle.dueAt, at('2027-12-04T08:00:00Z')), 2);
+  assert.equal(policy.deactivationDate(cycle.dueAt).toISOString(), '2028-11-04T08:00:00.000Z');
+});
+
+
+test('payment immediately prepares one next invoice and early maintenance sends no reminder', async () => {
+  reset();
+  members[0].membershipExpiresAt = at('2027-11-04T08:00:00Z');
+  await billing.prepareNextRenewalInvoice(members[0].id);
+  await billing.prepareNextRenewalInvoice(members[0].id);
+  assert.equal(invoices.length, 1);
+  assert.equal(invoices[0].membershipCoverageUntil.toISOString(), '2028-11-04T08:00:00.000Z');
+  assert.equal(invoices[0].amount, 50000);
+  assert.equal(mails.length, 0);
+  await billing.runRenewalChecks(at('2027-01-01T08:00:00Z'));
+  assert.equal(invoices.length, 1); assert.equal(mails.length, 0);
+});
+
+test('verified renewal prepares the following year while replay cannot create duplicates', async () => {
+  reset();
+  const bill = await billing.ensureMemberRenewalInvoice(members[0].id, oct);
+  bill.status = 'Pending_Verification';
+  const res = await call(paymentsController.verifyPayment, { transactionId: bill.id, action: 'Paid' });
+  assert.equal(res.statusCode, 200);
+  assert.equal(invoices.length, 2);
+  assert.equal(invoices[1].status, 'Unpaid');
+  assert.equal(invoices[1].renewalYear, 2028);
+  assert.equal(invoices[1].amount, 50000);
+  await billing.prepareNextRenewalInvoice(members[0].id);
+  assert.equal(invoices.length, 2);
+});
+
+
+test('an unpaid category annual fee prevents another invoice for the same next year', async () => {
+  reset();
+  invoices.push({ id: 'category-fee', memberId: members[0].id, txType: 'First_Year_Fee', categoryActivationAssessmentId: 'apc-1', membershipYears: 1, status: 'Unpaid' });
+  await billing.prepareNextRenewalInvoice(members[0].id);
+  await billing.runRenewalChecks(oct);
+  assert.equal(invoices.length, 1); assert.equal(mails.length, 0);
+});
+
+test('prepaying next year suppresses the old expiry reminders despite a new unpaid future invoice', async () => {
+  reset();
+  const bill = await billing.ensureMemberRenewalInvoice(members[0].id, oct);
+  bill.status = 'Pending_Verification';
+  const cleared = await call(paymentsController.verifyPayment, { transactionId: bill.id, action: 'Paid' });
+  assert.equal(cleared.statusCode, 200);
+  assert.equal(invoices.length, 2);
+  assert.equal(invoices[1].status, 'Unpaid');
+  for (const date of ['2026-10-01T10:00:00Z', '2026-11-01T10:00:00Z', '2026-12-01T10:00:00Z']) {
+    await billing.runRenewalChecks(at(date));
+  }
+  assert.equal(mails.length, 0);
+  assert.equal(notices.length, 0);
+  assert.equal(invoices.length, 2);
+  // The following unpaid year is reminded only near the extended expiry.
+  await billing.runRenewalChecks(at('2027-10-01T10:00:00Z'));
+  assert.equal(mails.length, 1);
+  assert.equal(notices[0].transactionId, invoices[1].id);
 });

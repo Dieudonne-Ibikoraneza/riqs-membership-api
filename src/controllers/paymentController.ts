@@ -11,10 +11,10 @@ import { finalizeStudentApplicationSubmission } from './teacherController';
 import * as paymentGateway from '../services/paymentGatewayService';
 import { paymentFailureReason, paymentOutcome, PAYMENT_RETRY_GUIDANCE } from '../services/paymentGatewayResult';
 import { processingFeeRequiresFailedRetry } from '../services/processingFeeEligibility';
-import { ensureMemberRenewalInvoice, refreshRenewalInvoice } from '../services/renewalBilling';
+import { ensureMemberRenewalInvoice, prepareNextRenewalInvoice, refreshRenewalInvoice } from '../services/renewalBilling';
 import { deactivationDate, renewalCycle } from '../services/renewalPolicy';
 import { issuePaymentReceipt } from '../services/receiptService';
-import { membershipPaymentExpiry } from '../services/membershipExpiry';
+import { addMembershipYears, membershipPaymentExpiry } from '../services/membershipExpiry';
 
 // 1. Submit a payment transaction record (manual receipt reference)
 export async function submitPayment(req: AuthenticatedRequest, res: Response) {
@@ -292,7 +292,7 @@ export async function verifyPayment(req: AuthenticatedRequest, res: Response) {
 
     if (action === 'Paid' && (existingTransaction.txType === 'First_Year_Fee' || existingTransaction.txType === 'Annual_Renewal')) {
       const now = new Date();
-      const effectiveExpiry = membershipPaymentExpiry(existingTransaction.member.membershipExpiresAt, existingTransaction.membershipCoverageUntil, now);
+      const effectiveExpiry = membershipPaymentExpiry(existingTransaction.member.membershipExpiresAt, existingTransaction.membershipCoverageUntil, existingTransaction.application?.approvedAt ?? now);
       const canReactivate = existingTransaction.txType === 'Annual_Renewal' && existingTransaction.member.renewalDeactivatedAt && now < deactivationDate(renewalCycle(effectiveExpiry).dueAt);
       transactionQueries.push(prisma.member.update({ where: { id: existingTransaction.memberId }, data: {
         membershipExpiresAt: effectiveExpiry, ...(canReactivate ? { renewalDeactivatedAt: null } : {})
@@ -351,6 +351,9 @@ export async function verifyPayment(req: AuthenticatedRequest, res: Response) {
     }
 
     const [updatedTransaction] = await prisma.$transaction(transactionQueries);
+    if (action === 'Paid' && ['First_Year_Fee', 'Annual_Renewal'].includes(existingTransaction.txType)) {
+      await prepareNextRenewalInvoice(existingTransaction.memberId);
+    }
 
     if (generatedMembershipId) {
       try {
@@ -753,6 +756,7 @@ async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: 
     const paid = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { status: 'Paid', clearedAt: new Date(), rejectionReason: null, ...(verifiedByEmail ? { verifiedByEmail } : {}) } });
     return { invoice: paid, activated: true, settled: true, email: invoice.member.email, name: invoice.member.fullName, membershipId, category: app.pendingUpgradeCategory?.categoryName };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  if (result.settled) await prepareNextRenewalInvoice(result.invoice.memberId);
   if (result.activated) {
     try {
       await sendMail(result.email!, 'membershipActivated', { name: result.name, membershipId: result.membershipId, category: result.category || '' });
@@ -777,16 +781,20 @@ async function settleCategoryActivation(transactionId: string, verifiedByEmail?:
     const app = invoice.application;
     if (!assessment || assessment.status !== 'Passed' || assessment.memberId !== invoice.memberId || assessment.applicationId !== app.id || !apcInvoice || !app.pendingUpgradeClass || !app.pendingUpgradeCategoryId || !app.pendingUpgradeCertCode) throw new Error('The passed APC and approved category could not be verified.');
     const membershipId = invoice.member.membershipClass === app.pendingUpgradeClass ? invoice.member.membershipId! : await nextMembershipId(`RIQS-${new Date().getFullYear()}-${app.pendingUpgradeCertCode}-`, tx);
+    const nextCategoryYear = addMembershipYears(invoice.member.membershipExpiresAt ?? new Date());
+    const categoryCoverage = invoice.membershipCoverageUntil && invoice.membershipCoverageUntil > nextCategoryYear
+      ? invoice.membershipCoverageUntil : nextCategoryYear;
     await tx.member.update({ where: { id: invoice.memberId }, data: {
       membershipId, membershipClass: app.pendingUpgradeClass,
-      membershipExpiresAt: membershipPaymentExpiry(invoice.member.membershipExpiresAt, invoice.membershipCoverageUntil), updatedAt: new Date()
+      membershipExpiresAt: categoryCoverage, updatedAt: new Date()
     } });
     await tx.application.update({ where: { id: app.id }, data: { categoryId: app.pendingUpgradeCategoryId, pendingUpgradeClass: null, pendingUpgradeCategoryId: null, pendingUpgradeCertCode: null, pendingUpgradePromoteToMentor: false } });
     await tx.apcAssessment.update({ where: { id: assessment.id }, data: { licenseIssued: true } });
-    const paid = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { status: 'Paid', clearedAt: new Date(), rejectionReason: null, ...(verifiedByEmail ? { verifiedByEmail } : {}) } });
+    const paid = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { membershipYears: 1, membershipCoverageUntil: categoryCoverage, status: 'Paid', clearedAt: new Date(), rejectionReason: null, ...(verifiedByEmail ? { verifiedByEmail } : {}) } });
     await tx.auditLog.create({ data: { memberId: invoice.memberId, actionByEmail: verifiedByEmail || 'system@riqs.rw', actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED', details: `New category annual fee ${invoice.transactionReference} verified; credentials ${membershipId} activated.` } });
     return { invoice: paid, settled: true };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000 });
+  if (result.settled) await prepareNextRenewalInvoice(result.invoice.memberId);
   if (result.settled) { try { await issuePaymentReceipt(result.invoice.id); } catch (error) { console.error('[Category activation] Receipt delivery failed'); } }
   return result.invoice;
 }
@@ -950,7 +958,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
   }
 
   const ops: any[] = [prisma.member.update({ where: { id: member.id }, data: {
-    membershipExpiresAt: membershipPaymentExpiry(member.membershipExpiresAt, transaction.membershipCoverageUntil, transaction.clearedAt || new Date())
+    membershipExpiresAt: membershipPaymentExpiry(member.membershipExpiresAt, transaction.membershipCoverageUntil, application.approvedAt ?? transaction.clearedAt ?? new Date())
   } })];
   // A callback from a legacy collection already in flight must retain received funds
   // without silently activating an unpaid APC upgrade or generating a later bill.
@@ -1008,6 +1016,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
 
   if (ops.length > 0) {
     await prisma.$transaction(ops);
+    await prepareNextRenewalInvoice(member.id);
   }
 
   if (generatedMembershipId) {

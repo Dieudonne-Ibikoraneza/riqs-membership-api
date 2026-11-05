@@ -1,3 +1,4 @@
+import { addMembershipYears } from '../services/membershipExpiry';
 import { normalizeCategoryDescription, InvalidCategoryDescription } from '../services/categoryDescription';
 import { paidMembershipYears } from '../services/upgradeBilling';
 import { ensureApcInvoice, notifyApcInvoice } from '../services/apcScheduling';
@@ -334,12 +335,13 @@ export async function handleReviewDecision(req: AuthenticatedRequest, res: Respo
     }
 
     else if (action === 'Approve') {
+      const approvedAt = new Date();
       const currentYear = new Date().getFullYear();
       const transactionReference = `INV-${applicationId.slice(0, 8)}-${currentYear}`;
       const txOps: any[] = [
         prisma.application.update({
           where: { id: applicationId },
-          data: { status: 'Approved', approvedAt: new Date(), updatedAt: new Date() }
+          data: { status: 'Approved', approvedAt, updatedAt: approvedAt }
         }),
         prisma.applicationStatusHistory.create({
           data: {
@@ -367,6 +369,7 @@ export async function handleReviewDecision(req: AuthenticatedRequest, res: Respo
             amount: app.category.annualRenewalFee,
             currency: app.category.currency || 'RWF',
             txType: 'First_Year_Fee',
+            membershipYears: 1, membershipCoverageUntil: addMembershipYears(approvedAt),
             transactionReference,
             status: 'Unpaid'
           }
@@ -620,9 +623,10 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
     const oldStatus = app.status;
 
     if (action === 'Approve') {
+      const approvedAt = new Date();
 
       const txOps: any[] = [
-        prisma.application.update({ where: { id: applicationId }, data: { status: 'Approved', approvedAt: new Date(), updatedAt: new Date() } }),
+        prisma.application.update({ where: { id: applicationId }, data: { status: 'Approved', approvedAt, updatedAt: approvedAt } }),
         prisma.applicationStatusHistory.create({
           data: { applicationId, changedByEmail: req.user.email, oldStatus, newStatus: 'Approved', reviewerNotes: notes || 'Application approved.' }
         }),
@@ -640,6 +644,7 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
               amount: app.category.annualRenewalFee,
               currency: (app.category.currency || 'RWF') as string,
               txType: 'First_Year_Fee',
+              membershipYears: 1, membershipCoverageUntil: addMembershipYears(approvedAt),
               transactionReference: `INV-${applicationId.slice(0, 8)}-${new Date().getFullYear()}`,
               status: 'Unpaid'
             }

@@ -44,3 +44,9 @@ test('registered graduates retain their IDs, exclude invalid and conflicting con
   assert.equal(parser.toSubmitRow(result.rows[0]).rawSourceRow, 2);
   assert.equal(parser.getDuplicateIssues([result.rows[1]]).size, 0);
 });
+
+test('import expiry preview uses the current Kigali year, including future imports', () => {
+  assert.equal(parser.currentImportExpiryDate(new Date('2027-04-01T10:00:00Z')), '2027-12-31');
+  assert.equal(parser.currentImportExpiryDate(new Date('2035-04-01T10:00:00Z')), '2035-12-31');
+  assert.equal(parser.currentImportExpiryDate(new Date('2026-12-31T22:00:00Z')), '2027-12-31');
+});

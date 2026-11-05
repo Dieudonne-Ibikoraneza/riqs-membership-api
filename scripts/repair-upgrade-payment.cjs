@@ -4,7 +4,13 @@
 require('ts-node/register');
 const { prisma } = require('../src/config/db');
 const { Prisma } = require('@prisma/client');
-const { membershipPaymentExpiry } = require('../src/services/membershipExpiry');
+// This repair reconciles historical calendar-year payments; it must not purchase a new year.
+function membershipPaymentExpiry(current, coverage, paidAt) {
+  const local = new Date(paidAt.getTime() + 2 * 60 * 60 * 1000);
+  const year = local.getUTCFullYear() + (local.getUTCMonth() === 11 ? 1 : 0);
+  const purchased = coverage ?? new Date(Date.UTC(year, 11, 31, 23, 59, 59));
+  return current && current > purchased ? current : purchased;
+}
 
 async function planRepair(tx, reference) {
   const payment = await tx.financialTransaction.findUnique({ where: { transactionReference: reference }, include: { member: true } });
