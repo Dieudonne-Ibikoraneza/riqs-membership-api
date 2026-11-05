@@ -1,3 +1,4 @@
+import { updateMemberIdentity } from '../controllers/adminMemberProfileController';
 import { getCertificateSignatories, updateCertificateSignatory } from '../controllers/certificateSignatoryController';
 import { Router } from 'express';
 import multer from 'multer';
@@ -102,6 +103,7 @@ router.get('/stats', requireAuth, requireRoles(['admin', 'admin_assistant', 'rev
  */
 router.get('/members', requireAuth, requireRoles(['admin', 'admin_assistant', 'reviewer', 'head_reviewer', 'approver']), getMembersRegistry);
 router.get('/members/:id', requireAuth, requireRoles(['admin', 'admin_assistant', 'reviewer', 'head_reviewer', 'approver']), getMemberById);
+router.patch('/members/:id/profile', requireAuth, requireRoles(['admin', 'admin_assistant']), updateMemberIdentity);
 
 /**
  * @openapi
