@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/.."
 
 MIGRATE=false
+SEED_MENTORSHIP_CORRECTION_EMAIL=false
 FOLLOW_LOGS=false
 ACTION=up
 PULL=false
@@ -15,7 +16,9 @@ Usage: ./scripts/deploy.sh [options]
 
 Options:
   --pull       Fast-forward the repository before deploying.
-  --migrate    Run Prisma migrations after the container starts.
+  --migrate    Apply Prisma migrations.
+  --seed-mentorship-correction-email
+               Install the correction email template before the API starts.
   --logs       Follow API logs after deployment.
   --down       Stop the backend instead of deploying it.
   -h, --help   Show this help.
@@ -29,6 +32,7 @@ while (($#)); do
   case "$1" in
     --pull) PULL=true ;;
     --migrate) MIGRATE=true ;;
+    --seed-mentorship-correction-email) SEED_MENTORSHIP_CORRECTION_EMAIL=true ;;
     --logs) FOLLOW_LOGS=true ;;
     --down) ACTION=down ;;
     -h|--help) usage; exit 0 ;;
@@ -56,12 +60,24 @@ if [[ ! -f .env ]]; then
   exit 1
 fi
 
-echo "Building and starting the RIQS backend..."
-docker compose up --build -d
+if [[ "$SEED_MENTORSHIP_CORRECTION_EMAIL" == true ]]; then
+  echo "Building the RIQS backend..."
+  docker compose build api
+else
+  echo "Building and starting the RIQS backend..."
+  docker compose up --build -d
+fi
 
 if [[ "$MIGRATE" == true ]]; then
   echo "Running Prisma migrations..."
   docker compose run --rm api npx prisma migrate deploy
+fi
+
+if [[ "$SEED_MENTORSHIP_CORRECTION_EMAIL" == true ]]; then
+  echo "Installing the mentorship correction email template..."
+  docker compose run --rm --no-deps api node dist/database/seedMentorshipCorrectionEmail.js
+  echo "Starting the RIQS backend..."
+  docker compose up --no-build -d
 fi
 
 echo

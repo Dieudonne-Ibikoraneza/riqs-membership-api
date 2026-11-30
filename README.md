@@ -155,6 +155,13 @@ docker compose down
 checkout has uncommitted or divergent changes, protecting local work. The
 backend entrypoint keeps the container immutable; migrations remain explicit.
 
+To deploy mentor correction emails to an existing database, run
+`./scripts/deploy.sh --seed-mentorship-correction-email`. The script installs
+only that template before starting the API. It preserves any edits to an
+existing template. To install just the template outside Docker, run
+`npm run seed:mentorship-correction-email` from `backend/`. The full Prisma
+seed also installs it when setting up a fresh database.
+
 Set `API_PORT` to change the host port while the container remains on 5000. The `/health` endpoint performs a database ping and is used by the Compose health check.
 
 ## Workflow and operations

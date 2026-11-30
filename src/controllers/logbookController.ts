@@ -5,6 +5,8 @@ import { z } from "zod";
 import { objectStorage, DEFAULT_BUCKET } from "../config/storage";
 import { AuthenticatedRequest } from "../middleware/auth";
 import { prisma } from "../config/db";
+import { sendMail } from "../config/mailer";
+import { mentorshipCorrectionEmail, mentorshipCorrectionEmailPayload } from "../config/mentorshipCorrectionEmail";
 
 const submitLogSchema = z.object({
   applicationId: z.string().uuid(),
@@ -333,7 +335,7 @@ export const submitMentorRecommendation = async (req: AuthenticatedRequest, res:
     if (!req.user) return res.status(401).json({ error: "Authentication required." });
     const assignment = await prisma.mentorshipAssignment.findUnique({
       where: { applicationId: data.applicationId },
-      include: { application: true }
+      include: { application: { select: { member: { select: { email: true, fullName: true } } } } }
     });
     if (!assignment) return res.status(404).json({ error: "Mentorship assignment not found." });
 
@@ -351,7 +353,8 @@ export const submitMentorRecommendation = async (req: AuthenticatedRequest, res:
       return res.status(409).json({ error: `This request is no longer awaiting mentor review. Current status: ${assignment.status}.` });
     }
 
-    if (!data.recommend && !data.mentorNotes) {
+    const notes = data.mentorNotes || "";
+    if (!data.recommend && !notes) {
       return res.status(400).json({ error: "Explain which documents or details the graduate should correct." });
     }
     if (data.recommend && (!assignment.yearOneReportUrl || !assignment.yearTwoReportUrl ||
@@ -368,7 +371,7 @@ export const submitMentorRecommendation = async (req: AuthenticatedRequest, res:
       },
       data: {
         mentorRecommended: data.recommend,
-        mentorNotes: data.mentorNotes || null,
+        mentorNotes: notes || null,
         ...(!data.recommend ? { adminNotes: null } : {}),
         // Every route — Associate (Not_Ready) included — goes through the
         // reviewer board before an Admin/Approver ever sees it. Skipping
@@ -379,7 +382,21 @@ export const submitMentorRecommendation = async (req: AuthenticatedRequest, res:
     });
     if (!updated) return res.status(409).json({ error: "The upgrade status has changed. Refresh and try again." });
 
-    res.json(updated);
+    if (data.recommend) return res.json(updated);
+
+    const graduate = assignment.application.member;
+    let notificationSent = false;
+    try {
+      await sendMail(
+        graduate.email,
+        mentorshipCorrectionEmail.id,
+        mentorshipCorrectionEmailPayload(graduate.fullName, notes)
+      );
+      notificationSent = true;
+    } catch (error) {
+      console.error("Could not email mentorship corrections for application", data.applicationId, error instanceof Error ? error.message : error);
+    }
+    res.json({ ...updated, notificationSent });
   } catch (error) {
     console.error("Error submitting recommendation:", error);
     if (error instanceof z.ZodError) return res.status(400).json({ error: "Validation failed", details: error.issues });

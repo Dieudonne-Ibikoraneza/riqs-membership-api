@@ -2,6 +2,7 @@ import defaultCategoryDescriptions from '../src/config/categoryDescriptions.json
 import { RIQS_CONTACT } from "../src/config/riqs-contact";
 import { PrismaClient, SystemRole, MemberClass } from '@prisma/client';
 import bcrypt from 'bcrypt';
+import { seedMentorshipCorrectionEmail } from '../src/database/seedMentorshipCorrectionEmail';
 
 const prisma = new PrismaClient();
 
@@ -600,7 +601,8 @@ async function main() {
       },
     });
   }
-  console.log('Database seeded with', templates.length, 'email templates.');
+  await seedMentorshipCorrectionEmail(prisma);
+  console.log('Database seeded with', templates.length + 1, 'email templates.');
 }
 
 main()
