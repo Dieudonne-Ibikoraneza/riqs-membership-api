@@ -1,15 +1,50 @@
-import { Request, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import { Response } from "express";
+import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { objectStorage, DEFAULT_BUCKET } from "../config/storage";
 import { AuthenticatedRequest } from "../middleware/auth";
-
-const prisma = new PrismaClient();
+import { prisma } from "../config/db";
 
 const submitLogSchema = z.object({
   applicationId: z.string().uuid(),
-  period: z.string().min(1)
+  period: z.string().min(1).max(100),
+  entryId: z.string().uuid().optional()
 });
+
+const editableDocuments: Prisma.MentorshipAssignmentWhereInput = {
+  OR: [
+    { upgradeRequested: false },
+    { upgradeRequested: null },
+    { status: "Correction_Required" },
+  ],
+};
+const documentsLocked = "Mentorship documents are locked during upgrade review.";
+
+function canEditDocuments(assignment: { upgradeRequested: boolean | null; status: string | null } | null) {
+  return !assignment?.upgradeRequested || assignment.status === "Correction_Required";
+}
+
+function readDocumentStatus(db: Prisma.TransactionClient, applicationId: string) {
+  return db.mentorshipAssignment.findUnique({
+    where: { applicationId },
+    select: { upgradeRequested: true, status: true },
+  });
+}
+
+// Serialize logbook writes and submission with updates to the assignment (including CPD uploads).
+async function lockAssignment(tx: Prisma.TransactionClient, applicationId: string) {
+  await tx.$queryRaw`SELECT id FROM mentorship_assignments WHERE application_id = ${applicationId}::uuid FOR UPDATE`;
+}
+
+async function discardUnusedUpload(filePath: string) {
+  try {
+    const { error } = await objectStorage.storage.from(DEFAULT_BUCKET).remove([filePath]);
+    if (error) console.error("Unable to remove unused mentorship upload:", error);
+  } catch (error) {
+    console.error("Unable to remove unused mentorship upload:", error);
+  }
+}
 
 // Mentorship progression (logbook entries, CPD activities, upgrade requests) is only for a
 // member whose application is actually Approved AND whose first-year membership fee is
@@ -24,7 +59,7 @@ async function assertMentorshipEligible(
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   const app = await prisma.application.findUnique({
     where: { id: applicationId },
-    include: { member: { select: { membershipId: true } } }
+    include: { member: { select: { membershipId: true, membershipExpiresAt: true } } }
   });
   if (!app) return { ok: false, status: 404, error: "Application not found." };
   if (app.memberId !== memberId) return { ok: false, status: 403, error: "Unauthorized access to this application." };
@@ -39,6 +74,9 @@ async function assertMentorshipEligible(
   const isFirstYearFeeCleared = firstYearFeeTx ? firstYearFeeTx.status === "Paid" : Boolean(app.member.membershipId);
   if (!isFirstYearFeeCleared) {
     return { ok: false, status: 402, error: "Please pay your first-year membership fee before continuing your mentorship progression." };
+  }
+  if (app.member.membershipExpiresAt && app.member.membershipExpiresAt <= new Date()) {
+    return { ok: false, status: 402, error: "Please renew your membership before continuing your mentorship progression." };
   }
 
   return { ok: true };
@@ -57,8 +95,15 @@ export const submitLogbookEntry = async (req: AuthenticatedRequest, res: Respons
       return res.status(eligibility.status).json({ error: eligibility.error });
     }
 
+    if (!canEditDocuments(await readDocumentStatus(prisma, data.applicationId))) {
+      return res.status(409).json({ error: documentsLocked });
+    }
+    if (data.entryId && !await prisma.logbookEntry.findFirst({ where: { id: data.entryId, applicationId: data.applicationId } })) {
+      return res.status(404).json({ error: "Logbook entry not found." });
+    }
+
     const file = req.file;
-    const uniqueName = `logbook_${Date.now()}_${file.originalname.replace(/\s+/g, "_")}`;
+    const uniqueName = `logbook_${randomUUID()}_${file.originalname.replace(/\s+/g, "_")}`;
     const filePath = `applications/${data.applicationId}/${uniqueName}`;
 
     const { error: storageError } = await objectStorage.storage
@@ -66,22 +111,34 @@ export const submitLogbookEntry = async (req: AuthenticatedRequest, res: Respons
       .upload(filePath, file.buffer, {
         contentType: file.mimetype,
         cacheControl: "3600",
-        upsert: true
+        upsert: false
       });
 
     if (storageError) {
       return res.status(500).json({ error: `Storage upload failure: ${storageError.message}` });
     }
 
-    const logEntry = await prisma.logbookEntry.create({
-      data: {
-        applicationId: data.applicationId,
-        period: data.period,
-        documentUrl: filePath
+    const logEntry = await prisma.$transaction(async tx => {
+      await lockAssignment(tx, data.applicationId);
+      if (!canEditDocuments(await readDocumentStatus(tx, data.applicationId))) {
+        return null;
       }
+      if (data.entryId) {
+        return tx.logbookEntry.update({
+          where: { id: data.entryId, applicationId: data.applicationId },
+          data: { documentUrl: filePath }
+        });
+      }
+      return tx.logbookEntry.create({
+        data: { applicationId: data.applicationId, period: data.period, documentUrl: filePath }
+      });
     });
+    if (!logEntry) {
+      await discardUnusedUpload(filePath);
+      return res.status(409).json({ error: documentsLocked });
+    }
 
-    res.status(201).json(logEntry);
+    res.status(data.entryId ? 200 : 201).json(logEntry);
   } catch (error: any) {
     console.error("Error submitting logbook entry:", error);
     if (error instanceof z.ZodError) {
@@ -168,29 +225,38 @@ export const uploadAnnualReport = async (req: AuthenticatedRequest, res: Respons
       return res.status(eligibility.status).json({ error: eligibility.error });
     }
 
+    const assignment = await readDocumentStatus(prisma, data.applicationId);
+    if (!assignment) return res.status(404).json({ error: "Mentorship assignment not found." });
+    if (!canEditDocuments(assignment)) {
+      return res.status(409).json({ error: documentsLocked });
+    }
+
     const file = req.file;
-    const uniqueName = `cpd_activities_year_${data.year}_${Date.now()}_${file.originalname.replace(/\s+/g, "_")}`;
+    const uniqueName = `cpd_activities_year_${data.year}_${randomUUID()}_${file.originalname.replace(/\s+/g, "_")}`;
     const filePath = `applications/${data.applicationId}/${uniqueName}`;
 
     const { error: storageError } = await objectStorage.storage
       .from(DEFAULT_BUCKET)
       .upload(filePath, file.buffer, {
         contentType: file.mimetype,
-        upsert: true
+        upsert: false
       });
 
     if (storageError) throw storageError;
 
-    const updated = await prisma.mentorshipAssignment.update({
-      where: { applicationId: data.applicationId },
-      data: {
-        ...(data.year === "1" ? { yearOneReportUrl: filePath } : { yearTwoReportUrl: filePath })
-      }
+    const [updated] = await prisma.mentorshipAssignment.updateManyAndReturn({
+      where: { applicationId: data.applicationId, ...editableDocuments },
+      data: data.year === "1" ? { yearOneReportUrl: filePath } : { yearTwoReportUrl: filePath }
     });
+    if (!updated) {
+      await discardUnusedUpload(filePath);
+      return res.status(409).json({ error: documentsLocked });
+    }
 
     res.json(updated);
   } catch (error) {
     console.error("Error uploading CPD activities:", error);
+    if (error instanceof z.ZodError) return res.status(400).json({ error: "Validation failed", details: error.issues });
     res.status(500).json({ error: "Failed to upload CPD activities" });
   }
 };
@@ -204,54 +270,53 @@ export const requestUpgrade = async (req: AuthenticatedRequest, res: Response) =
   try {
     const data = requestUpgradeSchema.parse(req.body);
     
-    const assignment = await prisma.mentorshipAssignment.findUnique({
-      where: { applicationId: data.applicationId },
-      include: { application: true }
-    });
-    if (!assignment) {
-      return res.status(404).json({ error: "Mentorship assignment not found" });
-    }
-    if (!req.user || assignment.application.memberId !== req.user.id) {
-      return res.status(403).json({ error: "Unauthorized access to mentorship upgrade" });
-    }
-
-    if (!assignment.mentorRegistrationNumber) {
-      return res.status(400).json({ error: "A mentor must be assigned before requesting an upgrade." });
-    }
-
+    if (!req.user) return res.status(401).json({ error: "Authentication required." });
     const eligibility = await assertMentorshipEligible(data.applicationId, req.user.id);
     if (!eligibility.ok) {
       return res.status(eligibility.status).json({ error: eligibility.error });
     }
 
-    // Each membership upgrade is a new reviewer-board cycle. Never carry
-    // reviewer submissions (or the previous forwarding note) from an
-    // earlier Associate/Professional upgrade into the next request.
-    const startsNewReviewCycle = !assignment.upgradeRequested ||
-      !["Pending_Reviewer_Board", "Pending_Admin_Review"].includes(assignment.status || "");
-
-    const updated = await prisma.$transaction(async (tx) => {
-      if (startsNewReviewCycle) {
-        await tx.mentorshipReview.deleteMany({
-          where: { mentorshipAssignmentId: assignment.id }
-        });
+    const result = await prisma.$transaction(async (tx) => {
+      await lockAssignment(tx, data.applicationId);
+      const assignment = await tx.mentorshipAssignment.findUnique({ where: { applicationId: data.applicationId } });
+      if (!assignment) return { status: 404, error: "Mentorship assignment not found." };
+      if (!assignment.mentorRegistrationNumber) {
+        return { status: 400, error: "A mentor must be assigned before requesting an upgrade." };
       }
+      if (assignment.upgradeRequested && !["Correction_Required", "Approved"].includes(assignment.status || "")) {
+        return { status: 409, error: "This upgrade is already being reviewed." };
+      }
+      const logbooks = await tx.logbookEntry.count({ where: { applicationId: data.applicationId } });
+      if (logbooks < 2 || !assignment.yearOneReportUrl || !assignment.yearTwoReportUrl) {
+        return { status: 400, error: "Upload both logbooks and both years of CPD activities before submitting." };
+      }
+      const priorPath = assignment.apcReadiness;
+      const apcReadiness = assignment.status === "Correction_Required" && (priorPath === "Ready" || priorPath === "Not_Ready")
+        ? priorPath : data.apcReadiness;
 
-      return tx.mentorshipAssignment.update({
+      await tx.mentorshipReview.deleteMany({ where: { mentorshipAssignmentId: assignment.id } });
+      const updated = await tx.mentorshipAssignment.update({
         where: { applicationId: data.applicationId },
         data: {
           upgradeRequested: true,
-          apcReadiness: data.apcReadiness,
+          apcReadiness,
           mentorRecommended: false,
-          ...(startsNewReviewCycle ? { adminNotes: null } : {}),
+          mentorNotes: null,
+          adminNotes: null,
+          agreedReviewPeriodStart: null,
+          agreedReviewPeriodEnd: null,
+          agreedReviewPeriodMonths: null,
+          finalComplianceStatus: null,
           status: "Pending_Mentor"
         }
       });
+      return { updated };
     });
-    
-    res.json(updated);
+    if (result.error) return res.status(result.status).json({ error: result.error });
+    res.json(result.updated);
   } catch (error) {
     console.error("Error requesting upgrade:", error);
+    if (error instanceof z.ZodError) return res.status(400).json({ error: "Validation failed", details: error.issues });
     res.status(500).json({ error: "Failed to request upgrade" });
   }
 };
@@ -259,7 +324,7 @@ export const requestUpgrade = async (req: AuthenticatedRequest, res: Response) =
 const submitMentorRecSchema = z.object({
   applicationId: z.string().uuid(),
   recommend: z.boolean(),
-  mentorNotes: z.string().optional()
+  mentorNotes: z.string().trim().max(2000).optional()
 });
 
 export const submitMentorRecommendation = async (req: AuthenticatedRequest, res: Response) => {
@@ -283,25 +348,41 @@ export const submitMentorRecommendation = async (req: AuthenticatedRequest, res:
       return res.status(400).json({ error: "The applicant has not submitted an upgrade request yet." });
     }
     if (assignment.status !== "Pending_Mentor") {
-      return res.status(400).json({ error: `This recommendation is not awaiting mentor action. Current status: ${assignment.status}.` });
+      return res.status(409).json({ error: `This request is no longer awaiting mentor review. Current status: ${assignment.status}.` });
     }
 
-    const updated = await prisma.mentorshipAssignment.update({
-      where: { applicationId: data.applicationId },
+    if (!data.recommend && !data.mentorNotes) {
+      return res.status(400).json({ error: "Explain which documents or details the graduate should correct." });
+    }
+    if (data.recommend && (!assignment.yearOneReportUrl || !assignment.yearTwoReportUrl ||
+      await prisma.logbookEntry.count({ where: { applicationId: data.applicationId } }) < 2)) {
+      return res.status(400).json({ error: "Both logbooks and both years of CPD activities must be submitted before recommending this upgrade." });
+    }
+
+    const [updated] = await prisma.mentorshipAssignment.updateManyAndReturn({
+      where: {
+        id: assignment.id,
+        status: "Pending_Mentor",
+        upgradeRequested: true,
+        mentorRegistrationNumber: mentor.membershipId,
+      },
       data: {
         mentorRecommended: data.recommend,
-        mentorNotes: data.mentorNotes?.trim() || null,
+        mentorNotes: data.mentorNotes || null,
+        ...(!data.recommend ? { adminNotes: null } : {}),
         // Every route — Associate (Not_Ready) included — goes through the
         // reviewer board before an Admin/Approver ever sees it. Skipping
         // straight to Pending_Admin_Review let an admin award Associate
         // status unilaterally with no committee review.
-        status: data.recommend ? "Pending_Reviewer_Board" : "Pending_Mentor"
+        status: data.recommend ? "Pending_Reviewer_Board" : "Correction_Required"
       }
     });
+    if (!updated) return res.status(409).json({ error: "The upgrade status has changed. Refresh and try again." });
 
     res.json(updated);
   } catch (error) {
     console.error("Error submitting recommendation:", error);
+    if (error instanceof z.ZodError) return res.status(400).json({ error: "Validation failed", details: error.issues });
     res.status(500).json({ error: "Failed to submit recommendation" });
   }
 };

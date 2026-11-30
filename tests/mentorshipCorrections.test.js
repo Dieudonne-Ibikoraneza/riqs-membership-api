@@ -1,0 +1,133 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+require('ts-node/register');
+
+const applicationId = '11111111-1111-4111-8111-111111111111';
+const entryId = '22222222-2222-4222-8222-222222222222';
+const graduate = { id: 'graduate' };
+const mentor = { id: 'mentor' };
+const file = { originalname: 'corrected.pdf', mimetype: 'application/pdf', buffer: Buffer.from('test document') };
+
+let assignment, entries, uploaded, removed, afterUpload;
+
+function reset() {
+  assignment = {
+    id: 'assignment', applicationId, mentorRegistrationNumber: 'MENTOR-1',
+    status: 'In_Progress', upgradeRequested: false, apcReadiness: 'Unknown',
+    yearOneReportUrl: 'cpd-one.pdf', yearTwoReportUrl: 'cpd-two.pdf',
+  };
+  entries = [
+    { id: entryId, applicationId, period: 'Year 1', documentUrl: 'logbook-one.pdf' },
+    { id: 'year-two', applicationId, period: 'Year 2', documentUrl: 'logbook-two.pdf' },
+  ];
+  uploaded = [];
+  removed = [];
+  afterUpload = undefined;
+}
+
+function matches(row, where) {
+  return Object.entries(where).every(([key, value]) =>
+    key === 'OR' ? value.some(part => matches(row, part)) : row[key] === value
+  );
+}
+
+const prisma = {
+  application: { findUnique: async () => ({
+    status: 'Approved', memberId: graduate.id, member: { membershipId: 'GRAD-1' },
+  }) },
+  member: { findUnique: async ({ where }) => ({
+    membershipId: where.id === mentor.id ? 'MENTOR-1' : 'MENTOR-2', systemRole: 'Mentor',
+  }) },
+  financialTransaction: { findFirst: async () => null },
+  mentorshipAssignment: {
+    findUnique: async ({ where }) => matches(assignment, where) ? { ...assignment } : null,
+    update: async ({ data }) => Object.assign(assignment, data),
+    updateManyAndReturn: async ({ where, data }) => matches(assignment, where)
+      ? [{ ...Object.assign(assignment, data) }] : [],
+  },
+  mentorshipReview: { deleteMany: async () => ({ count: 0 }) },
+  logbookEntry: {
+    count: async ({ where }) => entries.filter(entry => matches(entry, where)).length,
+    findFirst: async ({ where }) => entries.find(entry => matches(entry, where)),
+    findMany: async ({ where }) => entries.filter(entry => matches(entry, where)),
+    update: async ({ where, data }) => Object.assign(entries.find(entry => matches(entry, where)), data),
+  },
+  $queryRaw: async () => [],
+  $transaction: async callback => callback(prisma),
+};
+const bucket = {
+  upload: async path => { uploaded.push(path); afterUpload?.(); return { error: null }; },
+  remove: async paths => { removed.push(...paths); return { error: null }; },
+};
+for (const [path, exports] of [
+  ['../src/config/db.ts', { prisma }],
+  ['../src/config/storage.ts', { DEFAULT_BUCKET: 'test', objectStorage: { storage: { from: () => bucket } } }],
+]) {
+  const id = require.resolve(path);
+  require.cache[id] = { id, filename: id, loaded: true, exports };
+}
+const { getMentorshipProgress, requestUpgrade, submitLogbookEntry, submitMentorRecommendation, uploadAnnualReport } =
+  require('../src/controllers/logbookController.ts');
+
+async function call(handler, user, body = {}, document) {
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(payload) { this.body = payload; return this; },
+  };
+  await handler({ user, body: { applicationId, ...body }, params: { applicationId }, file: document }, res);
+  return res;
+}
+
+test('mentor returns a submitted upgrade, graduate replaces the files and resubmits the same path', async () => {
+  reset();
+  const replaceLogbook = () => call(submitLogbookEntry, graduate, { entryId, period: 'Year 1' }, file);
+  const replaceCpd = () => call(uploadAnnualReport, graduate, { year: '2' }, file);
+  assert.equal((await replaceLogbook()).statusCode, 200);
+  assert.equal((await replaceCpd()).statusCode, 200);
+  assert.equal((await call(requestUpgrade, graduate, { apcReadiness: 'Ready' })).statusCode, 200);
+  assert.equal((await replaceLogbook()).statusCode, 409);
+  assert.equal((await replaceCpd()).statusCode, 409);
+
+  assert.equal((await call(submitMentorRecommendation, { id: 'other-mentor' }, { recommend: false, mentorNotes: 'Replace Year 1 logbook' })).statusCode, 403);
+  assert.equal((await call(submitMentorRecommendation, mentor, { recommend: false, mentorNotes: '   ' })).statusCode, 400);
+  assert.equal((await call(submitMentorRecommendation, mentor, { recommend: false, mentorNotes: ' Replace Year 1 logbook and Year 2 CPD. ' })).statusCode, 200);
+  const progress = (await call(getMentorshipProgress, graduate)).body;
+  assert.equal(progress.assignment.status, 'Correction_Required');
+  assert.equal(progress.assignment.mentorNotes, 'Replace Year 1 logbook and Year 2 CPD.');
+  assert.equal((await call(submitMentorRecommendation, mentor, { recommend: true })).statusCode, 409);
+
+  const previousLogbook = entries[0].documentUrl;
+  const previousCpd = assignment.yearTwoReportUrl;
+  assert.equal((await replaceLogbook()).statusCode, 200);
+  assert.equal((await replaceCpd()).statusCode, 200);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].id, entryId);
+  assert.equal(entries[0].period, 'Year 1');
+  assert.notEqual(entries[0].documentUrl, previousLogbook);
+  assert.notEqual(assignment.yearTwoReportUrl, previousCpd);
+  assert.equal(assignment.yearOneReportUrl, 'cpd-one.pdf');
+
+  assert.equal((await call(requestUpgrade, graduate, { apcReadiness: 'Not_Ready' })).statusCode, 200);
+  assert.equal(assignment.status, 'Pending_Mentor');
+  assert.equal(assignment.apcReadiness, 'Ready');
+  assert.equal(assignment.mentorNotes, null);
+  assert.equal((await call(submitMentorRecommendation, mentor, { recommend: true })).statusCode, 200);
+  assert.equal(assignment.status, 'Pending_Reviewer_Board');
+  assert.equal((await call(requestUpgrade, graduate, { apcReadiness: 'Ready' })).statusCode, 409);
+});
+
+test('a replacement that finishes uploading after resubmission keeps the reviewed file in place', async () => {
+  for (const [handler, body] of [
+    [submitLogbookEntry, { entryId, period: 'Year 1' }],
+    [uploadAnnualReport, { year: '1' }],
+  ]) {
+    reset();
+    Object.assign(assignment, { status: 'Correction_Required', upgradeRequested: true });
+    afterUpload = () => { assignment.status = 'Pending_Mentor'; };
+    assert.equal((await call(handler, graduate, body, file)).statusCode, 409);
+    assert.equal(entries[0].documentUrl, 'logbook-one.pdf');
+    assert.equal(assignment.yearOneReportUrl, 'cpd-one.pdf');
+    assert.deepEqual(removed, uploaded);
+  }
+});
