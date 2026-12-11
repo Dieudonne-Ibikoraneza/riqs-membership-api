@@ -565,6 +565,7 @@ model FinancialTransaction {
   status               TransactionStatus? @default(Pending_Verification)
   verifiedByEmail      String?            @map("verified_by_email") @db.VarChar(255)
   rejectionReason      String?            @map("rejection_reason")
+  requiresPaymentReview Boolean           @default(false) @map("requires_payment_review")
   // Itemized APC upgrade invoice. Null membershipYears denotes a legacy transaction.
   invoiceItems         Json?              @map("invoice_items")
   membershipYears      Int?               @map("membership_years")
@@ -590,10 +591,28 @@ model FinancialTransaction {
   application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
 
   renewalReminders RenewalReminder[]
+  gatewayAttempts GatewayPaymentAttempt[]
 
   @@unique([memberId, renewalYear])
   @@index([activityAt(sort: Desc), id(sort: Desc)])
   @@map("financial_transactions")
+}
+
+model GatewayPaymentAttempt {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  transactionId     String            @map("transaction_id") @db.Uuid
+  providerReference String            @unique @map("provider_reference") @db.VarChar(100)
+  amount            Decimal           @db.Decimal(12, 2)
+  currency          String            @db.VarChar(3)
+  status            TransactionStatus @default(Pending_Verification)
+  failureReason     String?           @map("failure_reason")
+  confirmedAt       DateTime?         @map("confirmed_at") @db.Timestamptz
+  lastCheckedAt     DateTime?         @map("last_checked_at") @db.Timestamptz
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  transaction       FinancialTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+
+  @@index([transactionId, status])
+  @@map("gateway_payment_attempts")
 }
 
 model AuditLog {

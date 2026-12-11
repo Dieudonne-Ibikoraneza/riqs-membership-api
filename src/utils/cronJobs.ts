@@ -91,6 +91,10 @@ export async function runMentorshipChecks(now = new Date()) {
 }
 
 export async function runScheduledMaintenance(now = new Date()) {
+  try {
+    const { reconcilePendingGatewayPayments } = await import('../controllers/paymentController');
+    await reconcilePendingGatewayPayments();
+  } catch (error: any) { console.error('[Cron Jobs] gateway reconciliation:', error.message); }
   for (const [name, task] of [
     ['locked account cleanup', cleanupExpiredLockedAccounts],
     ['renewal lifecycle', runRenewalChecks],

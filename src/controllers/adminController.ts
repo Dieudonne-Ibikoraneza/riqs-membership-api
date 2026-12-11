@@ -2,6 +2,7 @@ import { addMembershipYears } from '../services/membershipExpiry';
 import { normalizeCategoryDescription, InvalidCategoryDescription } from '../services/categoryDescription';
 import { paidMembershipYears } from '../services/upgradeBilling';
 import { ensureApcInvoice, notifyApcInvoice } from '../services/apcScheduling';
+import { processingFeeClearanceWhere, requiredProcessingFeeAmount } from '../services/processingFeeEligibility';
 import { RIQS_CONTACT } from '../config/riqs-contact';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
@@ -127,20 +128,21 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
         if (!status) andConditions.push({ status: 'Pending_Approval' });
       }
     } else if (isReviewerOrHead) {
-      // Reviewers and Head Reviewer only see apps forwarded by admin (Under_Review and above)
-      if (view === 'all') {
-        if (!status) andConditions.push({ status: { in: ['Under_Review', 'Pending_Approval', 'Correction_Required', 'Approved', 'Rejected'] } });
+      const reviewerCorrection = {
+        status: 'Correction_Required',
+        statusHistory: { some: { oldStatus: 'Under_Review', newStatus: 'Correction_Required' } }
+      };
+      if (view === 'all' || status) {
+        andConditions.push({ OR: [
+          { status: { in: ['Under_Review', 'Pending_Approval', 'Approved', 'Rejected'] } },
+          reviewerCorrection
+        ] });
       } else {
-        if (!status) {
-          andConditions.push({
-            OR: [
-              { status: { in: ['Under_Review', 'Correction_Required'] } },
-              { mentorshipAssignment: { status: 'Pending_Reviewer_Board' } }
-            ]
-          });
-        } else {
-          andConditions.push({ status: status as ApplicationStatus });
-        }
+        andConditions.push({ OR: [
+          { status: 'Under_Review' },
+          reviewerCorrection,
+          { mentorshipAssignment: { status: 'Pending_Reviewer_Board' } }
+        ] });
       }
     }
 
@@ -340,7 +342,7 @@ export async function handleReviewDecision(req: AuthenticatedRequest, res: Respo
       const transactionReference = `INV-${applicationId.slice(0, 8)}-${currentYear}`;
       const txOps: any[] = [
         prisma.application.update({
-          where: { id: applicationId },
+          where: { id: applicationId, status: oldStatus, categoryId: app.categoryId, ...processingFeeClearanceWhere(app.category) },
           data: { status: 'Approved', approvedAt, updatedAt: approvedAt }
         }),
         prisma.applicationStatusHistory.create({
@@ -383,6 +385,9 @@ export async function handleReviewDecision(req: AuthenticatedRequest, res: Respo
 
     return res.status(400).json({ error: 'Invalid action. Only Approve, Flag, or Reject allowed.' });
   } catch (error: any) {
+    if (error.code === 'P2025') {
+      return res.status(409).json({ error: 'Refresh the application and confirm that the current processing fee is cleared before approving.' });
+    }
     console.error('[Admin Review Decision] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error resolving reviewer decision.' });
   }
@@ -408,7 +413,7 @@ export async function handleReviewerAction(req: AuthenticatedRequest, res: Respo
       where: { id: applicationId },
       include: {
         member: true,
-        category: { select: { processingFee: true } },
+        category: { select: { categoryName: true, categoryCode: true, processingFee: true, currency: true } },
         financialTransactions: { where: { txType: 'Processing_Fee' }, orderBy: { createdAt: 'desc' } }
       }
     });
@@ -508,7 +513,10 @@ export async function handleReviewerAction(req: AuthenticatedRequest, res: Respo
       const userId = req.user!.id;
 
       await prisma.$transaction(async (tx) => {
-        await tx.application.update({ where: { id: applicationId }, data: { status: 'Pending_Approval', updatedAt: new Date() } });
+        await tx.application.update({
+          where: { id: applicationId, status: 'Under_Review', categoryId: app.categoryId, ...processingFeeClearanceWhere(app.category) },
+          data: { status: 'Pending_Approval', updatedAt: new Date() }
+        });
         await tx.applicationStatusHistory.create({
           data: { applicationId, changedByEmail: userEmail, oldStatus: 'Under_Review', newStatus: 'Pending_Approval', reviewerNotes: notes?.trim() || null }
         });
@@ -536,14 +544,11 @@ export async function handleReviewerAction(req: AuthenticatedRequest, res: Respo
         return res.status(400).json({ error: `Cannot forward. Application is in "${app.status}" status.` });
       }
 
-      // Forwarding an application whose Processing Fee is Failed/Unpaid/still-Pending_Verification
-      // sends it into the reviewer queue with nothing to stop it reaching Approved despite an
-      // uncleared fee — the reviewers/approver have no reason to look at payment status at all,
-      // that's this stage's job. A Failed fee here should go back to the applicant via "Flag
-      // correction" (ReturnForCorrection already supports the Pending status) instead of forward.
-      const processingFeeAmount = Number(app.category?.processingFee || 0);
+      const processingFeeAmount = requiredProcessingFeeAmount(app.category);
       if (processingFeeAmount > 0) {
-        const processingFeeTx = pickAuthoritativeTransaction(app.financialTransactions);
+        const processingFeeTx = pickAuthoritativeTransaction(
+          app.financialTransactions.filter(tx => Number(tx.amount) === processingFeeAmount)
+        );
         if (!processingFeeTx || processingFeeTx.status !== 'Paid') {
           return res.status(400).json({
             error: processingFeeTx?.status === 'Failed'
@@ -554,7 +559,10 @@ export async function handleReviewerAction(req: AuthenticatedRequest, res: Respo
       }
 
       await prisma.$transaction([
-        prisma.application.update({ where: { id: applicationId }, data: { status: 'Under_Review', updatedAt: new Date() } }),
+        prisma.application.update({
+          where: { id: applicationId, status: 'Pending', categoryId: app.categoryId, ...processingFeeClearanceWhere(app.category) },
+          data: { status: 'Under_Review', updatedAt: new Date() }
+        }),
         prisma.applicationReview.deleteMany({ where: { applicationId } }), // Clear old review notes for the new round
         prisma.applicationStatusHistory.create({
           data: { applicationId, changedByEmail: req.user!.email, oldStatus: app.status, newStatus: 'Under_Review', reviewerNotes: notes || null }
@@ -580,6 +588,9 @@ export async function handleReviewerAction(req: AuthenticatedRequest, res: Respo
 
     return res.status(400).json({ error: 'Invalid action. Valid reviewer actions: SubmitReviewNote, ReturnForCorrection, ForwardToApprover, ForwardToReviewers.' });
   } catch (error: any) {
+    if (error.code === 'P2025') {
+      return res.status(409).json({ error: 'Refresh the application and confirm that the current processing fee is cleared before forwarding.' });
+    }
     console.error('[Reviewer Action] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error processing reviewer action.' });
   }
@@ -604,13 +615,8 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
     const app = await prisma.application.findUnique({
       where: { id: applicationId },
       include: { 
-        member: true, 
-        category: true,
-        financialTransactions: {
-          where: { txType: 'Processing_Fee' },
-          orderBy: { createdAt: 'desc' },
-          take: 1
-        }
+        member: true,
+        category: true
       }
     });
 
@@ -621,12 +627,13 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
     }
 
     const oldStatus = app.status;
+    const clearedApplication = { id: applicationId, status: oldStatus, categoryId: app.categoryId, ...processingFeeClearanceWhere(app.category) };
 
     if (action === 'Approve') {
       const approvedAt = new Date();
 
       const txOps: any[] = [
-        prisma.application.update({ where: { id: applicationId }, data: { status: 'Approved', approvedAt, updatedAt: approvedAt } }),
+        prisma.application.update({ where: clearedApplication, data: { status: 'Approved', approvedAt, updatedAt: approvedAt } }),
         prisma.applicationStatusHistory.create({
           data: { applicationId, changedByEmail: req.user.email, oldStatus, newStatus: 'Approved', reviewerNotes: notes || 'Application approved.' }
         }),
@@ -670,7 +677,7 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
 
       await prisma.$transaction([
         prisma.application.update({
-          where: { id: applicationId },
+          where: clearedApplication,
           // Approval-stage corrections go back to the reviewer committee.
           // Reviewers decide whether a correction must be requested from the applicant.
           data: { status: 'Under_Review', updatedAt: new Date() }
@@ -720,6 +727,9 @@ export async function handleApproverDecision(req: AuthenticatedRequest, res: Res
 
     return res.status(400).json({ error: 'Invalid action. Approver actions: Approve, Reject.' });
   } catch (error: any) {
+    if (error.code === 'P2025') {
+      return res.status(409).json({ error: 'Refresh the application and confirm that the current processing fee is cleared before approving or returning it to reviewers.' });
+    }
     console.error('[Approver Decision] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error processing approver decision.' });
   }
@@ -775,11 +785,10 @@ export async function getApplicationDetail(req: AuthenticatedRequest, res: Respo
     const allEducation = [...app.educationRecords, ...memberLinkedEducation];
     const allEmployment = [...app.employmentRecords, ...memberLinkedEmployment];
 
-    // A member can have several Processing_Fee rows (a rejected manual receipt
-    // upload alongside a mobile-money attempt that later succeeded, etc). A Paid
-    // one is authoritative — the fee is settled — regardless of anything else
-    // that failed before or after it.
-    const processingFeeTx = pickAuthoritativeTransaction(app.financialTransactions);
+    const processingFeeAmount = requiredProcessingFeeAmount(app.category);
+    const processingFeeTx = pickAuthoritativeTransaction(processingFeeAmount > 0
+      ? app.financialTransactions.filter(tx => Number(tx.amount) === processingFeeAmount)
+      : app.financialTransactions);
 
     // Keep legacy applications readable while a deployment is being upgraded.
     // The reviewer-board table is additive; an old database may not have it yet.
@@ -832,6 +841,7 @@ export async function getApplicationDetail(req: AuthenticatedRequest, res: Respo
       currency: app.category.currency,
       location: app.category.location,
       cat_entity_type: app.category.entityType,
+      processing_fee_required: processingFeeAmount > 0,
       processing_fee_cleared: processingFeeTx?.status === 'Paid',
       processing_fee_tx_id: processingFeeTx?.id || null,
       processing_fee_status: processingFeeTx?.status || null
