@@ -7,9 +7,9 @@ import crypto from 'crypto';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { sendMail, sendRawMail } from '../config/mailer';
 import { isTeacherOwnerOfApplication } from '../utils/teacherAccess';
-import { TransactionType, PaymentMethod, TransactionStatus } from '@prisma/client';
 import * as paymentGateway from '../services/paymentGatewayService';
-import { applyGatewayFeeResult } from './paymentController';
+import { applyGatewayFeeResult, sendReservedCollection, validCollectionPhone, paymentInitiationError } from './paymentController';
+import { assertInvoiceQuote, processingFeeInvoice, reserveGatewayCollection, withPaymentLock } from '../services/paymentCollection';
 
 // Mirrors the wizard's own documentChecklist bucketing (frontend/src/app/teacher/application/[id]/page.tsx)
 // so the key this check requires is exactly the key the wizard actually uploads documents under.
@@ -229,7 +229,7 @@ export async function submitStudentApplication(req: AuthenticatedRequest, res: R
     const fee = Number(app.category.processingFee || 0);
     if (fee > 0) {
       const clearedFee = await prisma.financialTransaction.findFirst({
-        where: processingFeeSubmissionWhere(applicationId, fee)
+        where: processingFeeSubmissionWhere(applicationId, fee, app.category.currency || 'RWF')
       });
       if (!clearedFee) {
         return res.status(402).json({
@@ -256,90 +256,23 @@ export async function submitStudentApplication(req: AuthenticatedRequest, res: R
 // still recorded against the student's own memberId (so it shows up on their record/receipts).
 export async function initiateStudentProcessingFeePayment(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-
-  const { id: applicationId } = req.params;
-  const { mobilephone } = req.body;
-  if (!mobilephone) return res.status(400).json({ error: 'mobilephone is required.' });
-
+  const applicationId = req.params.id;
   try {
-    const application = await prisma.application.findFirst({
-      where: { id: applicationId, status: { in: ['Draft', 'Correction_Required'] } },
-      include: { category: true, member: true }
+    const phone = validCollectionPhone(req.body.mobilephone);
+    if (req.user.role.toLowerCase() !== 'admin' && !await isTeacherOwnerOfApplication(req.user.email, applicationId)) {
+      return res.status(404).json({ error: 'Application not found.' });
+    }
+    const app = await prisma.application.findUnique({ where: { id: applicationId }, select: { memberId: true } });
+    if (!app) return res.status(404).json({ error: 'Application not found.' });
+    const invoice = await withPaymentLock(app.memberId, async tx => {
+      const current = await processingFeeInvoice(tx, applicationId, app.memberId);
+      if (current.status === 'Paid') return current;
+      assertInvoiceQuote(current, req.body.expectedAmount, req.body.expectedCurrency);
+      return reserveGatewayCollection(tx, current);
     });
-    if (!application || !application.category) {
-      return res.status(404).json({ error: 'Application not found or not eligible for payment.' });
-    }
-
-    if (req.user.role.toLowerCase() !== 'admin') {
-      const owns = await isTeacherOwnerOfApplication(req.user.email, applicationId);
-      if (!owns) return res.status(404).json({ error: 'Application not found or not eligible for payment.' });
-    }
-
-    const fee = Number(application.category.processingFee || 0);
-    if (fee <= 0) {
-      return res.status(400).json({ error: 'This category has no processing fee — you can submit directly.' });
-    }
-
-    const clearedFee = await prisma.financialTransaction.findFirst({
-      where: { applicationId, txType: 'Processing_Fee', status: 'Paid', amount: fee }
-    });
-    if (clearedFee) {
-      return res.status(200).json({ status: 'Paid', transactionId: clearedFee.id, message: 'Processing fee already paid.' });
-    }
-
-    const existingMomo = await prisma.financialTransaction.findFirst({
-      where: { applicationId, txType: 'Processing_Fee', paymentMethod: 'Mobile_Money', providerTransactionId: { not: null } },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    if (existingMomo?.status === 'Pending_Verification') {
-      return res.status(409).json({
-        error: 'A payment request is already in progress for this application.',
-        transactionId: existingMomo.id
-      });
-    }
-
-    const requesttransactionid = `PROC-${applicationId.slice(0, 8)}-${Date.now()}`;
-
-    const { data } = await paymentGateway.requestPayment({
-      amount: fee,
-      mobilephone: paymentGateway.normalizePhoneNumber(mobilephone),
-      requesttransactionid,
-      payerCode: application.member.membershipId || application.member.id,
-      payerNames: application.member.fullName,
-      payerEmail: application.member.email
-    });
-
-    if (!data?.success) {
-      return res.status(422).json({ error: data?.message || 'Payment request was rejected by the mobile money gateway.', guidance: PAYMENT_RETRY_GUIDANCE });
-    }
-
-    const txData = {
-      memberId: application.memberId,
-      applicationId,
-      amount: fee,
-      currency: application.category.currency || 'RWF',
-      txType: 'Processing_Fee' as TransactionType,
-      paymentMethod: 'Mobile_Money' as PaymentMethod,
-      transactionReference: requesttransactionid,
-      providerTransactionId: requesttransactionid,
-      status: 'Pending_Verification' as TransactionStatus,
-      rejectionReason: null
-    };
-
-    const transaction = existingMomo
-      ? await prisma.financialTransaction.update({ where: { id: existingMomo.id }, data: txData })
-      : await prisma.financialTransaction.create({ data: txData });
-
-    return res.status(200).json({
-      status: 'Pending',
-      transactionId: transaction.id,
-      message: data.message || 'Payment request sent. The student (or whoever holds that Mobile Money number) should approve the prompt on their phone.'
-    });
-  } catch (err: any) {
-    console.error('[Initiate Student Processing Fee Payment] Error:', err.message);
-    return res.status(500).json({ error: 'Internal server error initiating payment.' });
-  }
+    if (invoice.status === 'Paid') return res.status(200).json({ status: 'Paid', transactionId: invoice.id });
+    return await sendReservedCollection(res, invoice, phone);
+  } catch (error: any) { return paymentInitiationError(res, error); }
 }
 
 export async function getStudentProcessingFeePaymentStatus(req: AuthenticatedRequest, res: Response) {
