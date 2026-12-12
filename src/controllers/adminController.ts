@@ -56,6 +56,9 @@ export function buildDeleteNotificationEmail(fullName: string): string {
   `;
 }
 
+const MEMBERSHIP_UPGRADE_QUEUE_STATUS = 'Mentorship_Upgrade';
+const MEMBERSHIP_UPGRADE_QUEUE_STAGES = ['Pending_Reviewer_Board', 'Pending_Admin_Review'];
+
 // 1. Administrative Registry Queue (Paginated & Filterable)
 export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
   const { status, page = 1, limit = 10, view, q, location, category, sortKey = 'submitted', sortDir = 'desc' } = req.query;
@@ -90,15 +93,21 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
     }
 
     // 1. Process explicit status filter from dropdown
-    if (status) {
-      const statusStr = String(status).toLowerCase().replace(/ /g, '_');
+    const statusStr = String(status || '').toLowerCase().replace(/ /g, '_');
+    const filterMembershipUpgrades = statusStr === MEMBERSHIP_UPGRADE_QUEUE_STATUS.toLowerCase() || statusStr === 'membership_upgrade';
+    if (filterMembershipUpgrades) {
+      andConditions.push({
+        status: { not: 'Draft' },
+        mentorshipAssignment: { status: { in: MEMBERSHIP_UPGRADE_QUEUE_STAGES } }
+      });
+    } else if (status) {
       const validStatuses = ['Draft', 'Pending', 'Under_Review', 'Pending_Approval', 'Correction_Required', 'Approved', 'Rejected'];
       const matchedStatus = validStatuses.find(s => s.toLowerCase() === statusStr);
 
       if (matchedStatus) {
         andConditions.push({ status: matchedStatus as ApplicationStatus });
       } else {
-        return res.status(400).json({ error: `Invalid status parameter. Valid options: ${validStatuses.join(', ')}` });
+        return res.status(400).json({ error: `Invalid status parameter. Valid options: ${validStatuses.join(', ')}, Membership_Upgrade` });
       }
     }
 
@@ -130,9 +139,9 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
     } else if (isReviewerOrHead) {
       // Reviewers and Head Reviewer only see apps forwarded by admin (Under_Review and above)
       if (view === 'all') {
-        if (!status) andConditions.push({ status: { in: ['Under_Review', 'Pending_Approval', 'Correction_Required', 'Approved', 'Rejected'] } });
+        if (!status || filterMembershipUpgrades) andConditions.push({ status: { in: ['Under_Review', 'Pending_Approval', 'Correction_Required', 'Approved', 'Rejected'] } });
       } else {
-        if (!status) {
+        if (!status || filterMembershipUpgrades) {
           andConditions.push({
             OR: [
               { status: { in: ['Under_Review', 'Correction_Required'] } },
@@ -183,7 +192,7 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
     const formattedQueue = queue.map(app => ({
       id: app.id,
       member_id: app.memberId,
-      status: ['Pending_Reviewer_Board', 'Pending_Admin_Review'].includes(app.mentorshipAssignment?.status || '') ? 'Mentorship_Upgrade' : app.status,
+      status: MEMBERSHIP_UPGRADE_QUEUE_STAGES.includes(app.mentorshipAssignment?.status || '') ? MEMBERSHIP_UPGRADE_QUEUE_STATUS : app.status,
       submitted_at: app.submittedAt,
       full_name: app.member.fullName,
       email: app.member.email,
