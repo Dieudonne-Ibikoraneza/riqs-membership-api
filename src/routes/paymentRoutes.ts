@@ -213,7 +213,11 @@ router.get('/queue', requireAuth, requireRoles(['admin', 'admin_assistant', 'fin
  *             required:
  *               - applicationId
  *               - mobilephone
+ *               - expectedAmount
+ *               - expectedCurrency
  *             properties:
+ *               expectedAmount: { type: number }
+ *               expectedCurrency: { type: string, example: RWF }
  *               applicationId:
  *                 type: string
  *                 format: uuid
@@ -279,8 +283,12 @@ router.get('/processing-fee/status/:transactionId', requireAuth, paymentRateLimi
  *         application/json:
  *           schema:
  *             type: object
- *             required: [mobilephone]
+ *             required: [mobilephone, cpdDocumentUrl, expectedAmount, expectedCurrency]
  *             properties:
+ *               transactionId: { type: string, format: uuid }
+ *               expectedAmount: { type: number }
+ *               expectedCurrency: { type: string, example: RWF }
+ *               cpdDocumentUrl: { type: string, format: uuid }
  *               mobilephone:
  *                 type: string
  *     responses:
@@ -342,8 +350,11 @@ router.get('/annual-renewal/status/:transactionId', requireAuth, paymentRateLimi
  *         application/json:
  *           schema:
  *             type: object
- *             required: [mobilephone]
+ *             required: [transactionId, mobilephone, expectedAmount, expectedCurrency]
  *             properties:
+ *               transactionId: { type: string, format: uuid }
+ *               expectedAmount: { type: number }
+ *               expectedCurrency: { type: string, example: RWF }
  *               mobilephone:
  *                 type: string
  *     responses:
@@ -374,9 +385,11 @@ router.get('/annual-renewal/status/:transactionId', requireAuth, paymentRateLimi
  *         application/json:
  *           schema:
  *             type: object
- *             required: [transactionId, mobilephone]
+ *             required: [transactionId, mobilephone, expectedAmount, expectedCurrency]
  *             properties:
  *               transactionId: { type: string, format: uuid }
+ *               expectedAmount: { type: number }
+ *               expectedCurrency: { type: string, example: RWF }
  *               mobilephone: { type: string }
  *     responses:
  *       200: { description: Payment initiated or confirmed }
@@ -504,7 +517,7 @@ router.post(
  * /api/v1/payments/request:
  *   post:
  *     summary: Request a Mobile Money collection
- *     description: Initiates a payment collection from a subscriber. The gateway responds Pending immediately; the final outcome is delivered asynchronously to /api/v1/payments/callback (or /notification). Credentials and callback URL are attached server-side from environment configuration.
+ *     description: Initiates a staff-authorized collection for an existing member invoice with a matching quote. The gateway responds Pending immediately; the final outcome is delivered asynchronously to /api/v1/payments/callback (or /notification). Credentials and callback URL are attached server-side from environment configuration.
  *     tags:
  *       - Payments & Invoices
  *     requestBody:
@@ -514,19 +527,16 @@ router.post(
  *           schema:
  *             type: object
  *             required:
- *               - amount
+ *               - transactionId
  *               - mobilephone
- *               - requesttransactionid
+ *               - expectedAmount
+ *               - expectedCurrency
  *             properties:
- *               amount:
- *                 type: string
- *                 example: "1000"
- *               mobilephone:
- *                 type: string
- *                 example: "250785971082"
- *               requesttransactionid:
- *                 type: string
- *                 example: "34555"
+ *               transactionId: { type: string, format: uuid }
+ *               expectedAmount: { type: number }
+ *               expectedCurrency: { type: string, example: RWF }
+ *               mobilephone: { type: string }
+ *               cpdDocumentUrl: { type: string, format: uuid }
  *     responses:
  *       200:
  *         description: Payment request accepted — Pending, awaiting subscriber confirmation.

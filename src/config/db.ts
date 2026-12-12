@@ -17,6 +17,9 @@ const isLocal = dbUrl?.includes('localhost') || dbUrl?.includes('127.0.0.1') || 
 
 const pool = new Pool({
   connectionString: dbUrl,
+  // The Prisma pg adapter serializes/parses timestamps as UTC. Keep the SQL
+  // session in UTC even when PostgreSQL's host uses Africa/Kigali or another zone.
+  options: '-c timezone=UTC',
   ssl: isLocal ? false : { rejectUnauthorized: false }
 });
 const adapter = new PrismaPg(pool);

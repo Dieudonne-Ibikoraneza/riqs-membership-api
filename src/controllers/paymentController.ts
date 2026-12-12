@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
-import { TransactionType, PaymentMethod, TransactionStatus, Prisma, FinancialTransaction } from '@prisma/client';
+import { TransactionType, TransactionStatus, Prisma, FinancialTransaction } from '@prisma/client';
 import { deriveMemberClass, getCertificateCode } from '../utils/membershipUtils';
 import { sendMail } from '../config/mailer';
 import { nextMembershipId } from './progressionController';
@@ -10,113 +10,72 @@ import { finalizeApplicationSubmission } from './applicantController';
 import { finalizeStudentApplicationSubmission } from './teacherController';
 import * as paymentGateway from '../services/paymentGatewayService';
 import { paymentFailureReason, paymentOutcome, PAYMENT_RETRY_GUIDANCE } from '../services/paymentGatewayResult';
-import { processingFeeRequiresFailedRetry } from '../services/processingFeeEligibility';
-import { ensureMemberRenewalInvoice, prepareNextRenewalInvoice, refreshRenewalInvoice } from '../services/renewalBilling';
+import { ensureMemberRenewalInvoice, ensureRenewalInvoice, prepareNextRenewalInvoice, refreshRenewalInvoice } from '../services/renewalBilling';
 import { deactivationDate, renewalCycle } from '../services/renewalPolicy';
 import { issuePaymentReceipt } from '../services/receiptService';
 import { addMembershipYears, membershipPaymentExpiry } from '../services/membershipExpiry';
+import { assertInvoiceQuote, assertNoUnresolvedCollection, assertPaymentDocument, PaymentError, processingFeeInvoice, reserveGatewayCollection, withPaymentLock } from '../services/paymentCollection';
 
 // 1. Submit a payment transaction record (manual receipt reference)
 export async function submitPayment(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-
-  const {
-    applicationId, amount, currency, txType, transactionId,
-    paymentMethod, transactionReference, receiptUrl, cpdDocumentUrl
-  } = req.body;
-
-  if (!amount || !currency || !txType || !paymentMethod || !transactionReference) {
-    return res.status(400).json({ error: 'Missing required payment fields: amount, currency, txType, paymentMethod, transactionReference.' });
+  const memberId = req.user.id;
+  const { applicationId, transactionId, amount, currency, txType, paymentMethod, transactionReference, receiptUrl, cpdDocumentUrl } = req.body;
+  if (!['Processing_Fee', 'First_Year_Fee', 'Annual_Renewal', 'Stamp_Fee'].includes(txType)
+    || !['Manual_Payment', 'Bank_Transfer', 'Manual_Cash', 'Card_Payment'].includes(paymentMethod)
+    || typeof transactionReference !== 'string' || !transactionReference.trim() || transactionReference.length > 255) {
+    return res.status(400).json({ error: 'A valid fee type, manual payment method and payment reference are required.' });
   }
-
   try {
-    if (['First_Year_Fee', 'Annual_Renewal'].includes(txType)) {
-      const bundledUpgrade = await prisma.financialTransaction.findFirst({ where: {
-        memberId: req.user.id, upgradeAssessmentId: { not: null }, membershipYears: { gt: 0 },
-        status: { in: ['Unpaid', 'Failed', 'Pending_Verification'] }
-      } });
-      if (bundledUpgrade) return res.status(409).json({ error: 'Your outstanding membership year is included in your APC + Stamp Fee invoice. Please pay that invoice.' });
-    }
-    // Check for duplicate transaction reference (fraud prevention)
-    const dupCheck = await prisma.financialTransaction.findUnique({
-      where: { transactionReference }
-    });
-    
-    if (dupCheck) {
-      return res.status(409).json({ error: 'Duplicate transaction reference. This reference code has already been submitted.' });
-    }
-
-    const renewalInvoice = txType === 'Annual_Renewal' ? await ensureMemberRenewalInvoice(req.user.id) : null;
-    if (renewalInvoice && !['Unpaid', 'Failed'].includes(renewalInvoice.status || '')) return res.status(409).json({ error: 'This renewal invoice is already paid or awaiting verification.' });
-    if (renewalInvoice && transactionId && transactionId !== renewalInvoice.id) return res.status(409).json({ error: 'Please refresh and pay the current renewal invoice.' });
-    let existingTx = renewalInvoice || await prisma.financialTransaction.findFirst({
-      where: {
-        ...(transactionId ? { id: transactionId } : {}),
-        memberId: req.user.id,
-        applicationId: applicationId || null,
-        txType: txType as TransactionType,
-        status: { in: ['Unpaid', 'Failed'] }
-      }
-    });
-
-    if ((txType === 'Stamp_Fee' || transactionId) && !existingTx) {
-      return res.status(400).json({ error: 'No outstanding invoice found.' });
-    }
-    if (existingTx?.upgradeAssessmentId && existingTx.renewalBaseAmount != null) existingTx = await prisma.$transaction(tx => refreshRenewalInvoice(tx, existingTx!, new Date()), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    if (existingTx && (existingTx.categoryActivationAssessmentId || existingTx.upgradeAssessmentId || renewalInvoice) && (Number(amount) !== Number(existingTx.amount) || currency !== existingTx.currency)) {
-      return res.status(400).json({ error: 'The amount and currency must match your invoice, including any late renewal fee. Refresh your payment page for the current amount.' });
-    }
-    if (txType === 'First_Year_Fee' && !existingTx?.categoryActivationAssessmentId && existingTx?.applicationId) {
-      const pending = await prisma.application.findUnique({ where: { id: existingTx.applicationId } });
-      if (['Professional', 'Technologist'].includes(pending?.pendingUpgradeClass || '')) return res.status(409).json({ error: 'This older upgrade invoice needs review by the Secretariat. Please use the APC + Stamp Fee invoice.', code: 'LEGACY_UPGRADE_INVOICE' });
-    }
-    let transaction;
-    if (existingTx) {
-      const submission = {
-          amount,
-          currency,
-          paymentMethod: paymentMethod as PaymentMethod,
-          transactionReference,
-          receiptUrl: receiptUrl || null,
-          cpdDocumentUrl: cpdDocumentUrl || null,
-          status: 'Pending_Verification',
-          rejectionReason: null, // clear previous reason
-          // If this row was previously used for a (failed) gateway attempt — e.g. the member
-          // tried Mobile Money first, it failed, and they fell back to manual upload — it would
-          // still carry that attempt's providerTransactionId. verifyPayment refuses to manually
-          // clear any row with one set (that's precisely what stops staff from rubber-stamping
-          // an unpaid gateway transaction), which would otherwise permanently lock staff out of
-          // reviewing this now-manual submission. A manual submission never goes through the
-          // gateway, so it must never carry one.
-          providerTransactionId: null
-      };
-      if (renewalInvoice) {
-        const claimed = await prisma.financialTransaction.updateMany({ where: { id: existingTx.id, amount: existingTx.amount, status: { in: ['Unpaid', 'Failed'] } }, data: submission as Prisma.FinancialTransactionUpdateManyMutationInput });
-        if (!claimed.count) return res.status(409).json({ error: 'The renewal invoice changed. Refresh and submit the current total.' });
-        transaction = await prisma.financialTransaction.findUniqueOrThrow({ where: { id: existingTx.id } });
+    const renewal = txType === 'Annual_Renewal' ? await ensureMemberRenewalInvoice(memberId) : null;
+    const transaction = await withPaymentLock(memberId, async tx => {
+      let invoice: FinancialTransaction | null;
+      if (txType === 'Processing_Fee') {
+        invoice = await processingFeeInvoice(tx, applicationId, memberId);
+        if (invoice.status === 'Paid') throw new PaymentError('The processing fee for this application is already paid.');
       } else {
-        transaction = await prisma.financialTransaction.update({ where: { id: existingTx.id }, data: submission as Prisma.FinancialTransactionUpdateInput });
+        const id = transactionId || renewal?.id;
+        if (!id) throw new PaymentError('Select the invoice you want to pay.', 400);
+        invoice = await tx.financialTransaction.findFirst({ where: { id, memberId, txType } });
+        if (!invoice || (renewal && invoice.id !== renewal.id)) throw new PaymentError('The selected invoice is unavailable. Refresh your payments page.', 404);
       }
-    } else {
-      transaction = await prisma.financialTransaction.create({
-        data: {
-          memberId: req.user.id,
-          applicationId: applicationId || null,
-          amount,
-          currency,
-          txType: txType as TransactionType,
-          paymentMethod: paymentMethod as PaymentMethod,
-          transactionReference,
-          receiptUrl: receiptUrl || null,
-          cpdDocumentUrl: cpdDocumentUrl || null,
-          status: 'Pending_Verification'
-        }
+      if (transactionId && transactionId !== invoice.id) throw new PaymentError('The selected invoice changed. Refresh your payments page.');
+      if (applicationId && invoice.applicationId !== applicationId) throw new PaymentError('The invoice does not belong to that application.', 400);
+      if (invoice.renewalBaseAmount != null) invoice = await refreshRenewalInvoice(tx, invoice, new Date());
+      await assertNoUnresolvedCollection(tx, invoice);
+      assertInvoiceQuote(invoice, amount, currency);
+      const receipt = await assertPaymentDocument(tx, receiptUrl, invoice.applicationId);
+      if (txType === 'Annual_Renewal') await assertPaymentDocument(tx, cpdDocumentUrl, invoice.applicationId);
+      const duplicateProof = await tx.financialTransaction.findFirst({
+        where: { receiptUrl, id: { not: invoice.id }, status: { in: ['Paid', 'Pending_Verification'] } }
       });
-    }
-
+      if (duplicateProof) throw new PaymentError('This proof is already attached to another payment.');
+      const duplicateReference = await tx.financialTransaction.findUnique({ where: { transactionReference: transactionReference.trim() } });
+      if (duplicateReference && duplicateReference.id !== invoice.id) throw new PaymentError('This payment reference has already been submitted.');
+      if (txType === 'First_Year_Fee' && !invoice.categoryActivationAssessmentId) {
+        const app = await tx.application.findUnique({ where: { id: invoice.applicationId! } });
+        if (!app || app.memberId !== memberId || app.status !== 'Approved') throw new PaymentError('This application is not ready for membership payment.');
+        if (['Professional', 'Technologist'].includes(app.pendingUpgradeClass || '')) throw new PaymentError('Please use the APC + Stamp Fee invoice for this upgrade.');
+      }
+      if (['First_Year_Fee', 'Annual_Renewal'].includes(txType)) {
+        const bundled = await tx.financialTransaction.findFirst({ where: {
+          memberId, upgradeAssessmentId: { not: null }, membershipYears: { gt: 0 }, status: { in: ['Unpaid', 'Failed', 'Pending_Verification'] }
+        } });
+        if (bundled) throw new PaymentError('Your outstanding membership year is included in your APC + Stamp Fee invoice.');
+      }
+      await tx.auditLog.create({ data: {
+        memberId, actionByEmail: req.user!.email, actionType: 'PAYMENT_PROOF_SUBMITTED',
+        details: JSON.stringify({ transactionId: invoice.id, previousReference: invoice.transactionReference, reference: transactionReference.trim(), receiptUrl, receiptFilePath: receipt.fileUrl })
+      } });
+      return tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+        paymentMethod, transactionReference: transactionReference.trim(), receiptUrl,
+        cpdDocumentUrl: cpdDocumentUrl || null, status: 'Pending_Verification', rejectionReason: null,
+        providerTransactionId: null, clearedAt: null, verifiedByEmail: null
+      } });
+    });
     return res.status(201).json({ message: 'Payment submitted for verification.', transaction });
   } catch (error: any) {
-    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (error.status) return res.status(error.status).json({ error: error.message, transactionId: error.transactionId });
     if (['P2002', 'P2034'].includes(error.code)) return res.status(409).json({ error: 'The invoice changed. Refresh and try again.' });
     console.error('[Submit Payment] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error submitting payment.' });
@@ -128,6 +87,9 @@ export async function getPaymentHistory(req: AuthenticatedRequest, res: Response
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
 
   try {
+    // Imported memberships may not have an invoice yet. Prepare the server quote,
+    // including overdue charges, before the member sees their payment options.
+    await withPaymentLock(req.user.id, tx => ensureRenewalInvoice(tx, req.user!.id, new Date(), true));
     const transactions = await prisma.financialTransaction.findMany({
       where: { memberId: req.user.id },
       orderBy: [{ activityAt: 'desc' }, { id: 'desc' }]
@@ -142,281 +104,93 @@ export async function getPaymentHistory(req: AuthenticatedRequest, res: Response
 // 3. Admin: Verify/Clear a payment (Finance Officer action)
 export async function verifyPayment(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-
   const { transactionId, action, rejectionReason } = req.body;
-  // action: 'Paid' | 'Failed' | 'Refunded'
-
-  if (!transactionId || !action) {
-    return res.status(400).json({ error: 'Missing transactionId or action.' });
-  }
-
-  const validActions = ['Paid', 'Failed', 'Refunded'];
-  if (!validActions.includes(action)) {
-    return res.status(400).json({ error: `Invalid action. Must be one of: ${validActions.join(', ')}` });
-  }
-
-  if ((action === 'Failed' || action === 'Refunded') && !rejectionReason) {
-    return res.status(400).json({ error: 'Rejection reason is mandatory when failing or refunding a payment.' });
-  }
-
+  if (!transactionId || !['Paid', 'Failed', 'Refunded'].includes(action)) return res.status(400).json({ error: 'A transaction and valid payment action are required.' });
+  if (action !== 'Paid' && (typeof rejectionReason !== 'string' || !rejectionReason.trim())) return res.status(400).json({ error: 'A rejection reason is required.' });
   try {
-    const existingTransaction = await prisma.financialTransaction.findUnique({
-      where: { id: transactionId },
-      include: {
-        member: true,
-        application: { include: { category: true, pendingUpgradeCategory: true } }
+    const candidate = await prisma.financialTransaction.findUnique({ where: { id: transactionId } });
+    if (!candidate) throw new PaymentError('Transaction not found.', 404);
+    const result = await withPaymentLock(candidate.memberId, async tx => {
+      const invoice = await tx.financialTransaction.findUniqueOrThrow({ where: { id: transactionId }, include: { application: { include: { category: true } } } });
+      if (invoice.requiresPaymentReview) throw new PaymentError('This payment requires reconciliation of its provider attempts before manual verification.');
+      if (action === 'Paid' && invoice.status === 'Paid') return invoice;
+      if (invoice.status !== 'Pending_Verification') throw new PaymentError('This transaction is no longer awaiting verification.');
+      const cpdReview = invoice.txType === 'Annual_Renewal' && invoice.clearedAt;
+      if (invoice.providerTransactionId && !(cpdReview && action === 'Paid')) throw new PaymentError('Mobile Money payments are confirmed by the provider. Check their status instead.', 400);
+      const unresolved = await tx.gatewayPaymentAttempt.findFirst({ where: { transactionId, status: 'Pending_Verification' } });
+      if (unresolved) throw new PaymentError('A gateway collection is still unresolved for this invoice.');
+      if (action === 'Paid') {
+        if (invoice.txType === 'First_Year_Fee' && !invoice.categoryActivationAssessmentId
+          && ['Professional', 'Technologist'].includes(invoice.application?.pendingUpgradeClass || '')) {
+          throw new PaymentError('Please use the APC + Stamp Fee invoice for this upgrade.');
+        }
+        if (!cpdReview) await assertPaymentDocument(tx, invoice.receiptUrl, invoice.applicationId);
+        if (invoice.txType === 'Annual_Renewal') await assertPaymentDocument(tx, invoice.cpdDocumentUrl, invoice.applicationId);
+        if (invoice.txType === 'Processing_Fee') {
+          if (!invoice.application?.category) throw new PaymentError('The fee application could not be verified.');
+          assertInvoiceQuote(invoice, invoice.application.category.processingFee, invoice.application.category.currency || 'RWF');
+          const otherPaid = await tx.financialTransaction.findFirst({ where: {
+            id: { not: invoice.id }, applicationId: invoice.applicationId, memberId: invoice.memberId,
+            txType: 'Processing_Fee', amount: invoice.amount, currency: invoice.currency, status: 'Paid'
+          } });
+          if (otherPaid) throw new PaymentError('This processing fee is already settled. Reconcile this additional receipt before clearing it.');
+        }
       }
+      await tx.auditLog.create({ data: {
+        memberId: invoice.memberId, actionByEmail: req.user!.email, actionType: 'PAYMENT_VERIFICATION',
+        details: `Transaction ${transactionId} marked as ${action}.`
+      } });
+      if (action === 'Paid' && invoice.categoryActivationAssessmentId) return settleCategoryActivation(invoice.id, req.user!.email, tx);
+      if (action === 'Paid' && invoice.txType === 'Stamp_Fee' && invoice.upgradeAssessmentId) return settleApcUpgradePayment(invoice.id, req.user!.email, tx);
+      const updated = await tx.financialTransaction.update({ where: { id: transactionId }, data: {
+        status: action, rejectionReason: action === 'Paid' ? null : rejectionReason.trim(),
+        verifiedByEmail: req.user!.email, clearedAt: action === 'Paid' ? (invoice.clearedAt || new Date()) : null
+      } });
+      if (action === 'Paid' && invoice.txType === 'First_Year_Fee') await finalizeFirstYearFeeGatewayClearance(invoice.id, tx);
+      if (action === 'Paid' && invoice.txType === 'Annual_Renewal') {
+        const member = await tx.member.findUniqueOrThrow({ where: { id: invoice.memberId } });
+        const expiry = membershipPaymentExpiry(member.membershipExpiresAt, invoice.membershipCoverageUntil, invoice.application?.approvedAt ?? new Date());
+        const reactivate = member.renewalDeactivatedAt && new Date() < deactivationDate(renewalCycle(expiry).dueAt);
+        await tx.member.update({ where: { id: member.id }, data: { membershipExpiresAt: expiry, ...(reactivate ? { renewalDeactivatedAt: null } : {}) } });
+        if (reactivate) await tx.auditLog.create({ data: {
+          memberId: member.id, actionByEmail: req.user!.email, actionType: 'RENEWAL_ACCOUNT_REACTIVATED', details: `Renewal invoice ${invoice.id} cleared; account reactivated.`
+        } });
+      }
+      if (action === 'Failed' && invoice.txType === 'Processing_Fee' && ['Under_Review', 'Pending_Approval'].includes(invoice.application?.status || '')) {
+        await tx.application.update({ where: { id: invoice.applicationId! }, data: { status: 'Correction_Required', updatedAt: new Date() } });
+        await tx.applicationStatusHistory.create({ data: {
+          applicationId: invoice.applicationId!, oldStatus: invoice.application!.status, newStatus: 'Correction_Required',
+          changedByEmail: req.user!.email, reviewerNotes: `Your processing fee proof was rejected: ${rejectionReason.trim()}. Upload a valid proof to continue.`
+        } });
+      }
+      return updated;
     });
-
-    if (!existingTransaction || existingTransaction.status !== 'Pending_Verification') {
-      return res.status(400).json({ error: 'Transaction not found or already verified.' });
-    }
-
-    // A transaction with a providerTransactionId was initiated through the live payment gateway
-    // gateway (see paymentController.initiateProcessingFeePayment) and its payment veracity is
-    // only ever resolved by the gateway itself (its callback, or the status-poll fallback) —
-    // never by staff. paymentMethod alone can't be used for this check: the manual
-    // receipt-upload flow tags its rows 'Manual_Payment' (never through our gateway, whatever
-    // rail the member actually used). Manually flipping a still-unresolved gateway row to Paid would let
-    // it be marked paid without money ever actually moving, which is exactly the fraud risk
-    // this restriction exists to prevent.
-    //
-    // The one carve-out: an Annual_Renewal row the gateway already confirmed (clearedAt is
-    // set — see applyGatewayFeeResult) is deliberately held in Pending_Verification pending an
-    // Admin/Admin Assistant's CPD/Annual Report review, not because the payment is in doubt.
-    // Staff confirming 'Paid' there is signing off on CPD compliance, not re-verifying money
-    // that's already cleared — so it's exempt from the block. Failed/Refunded stay blocked
-    // unconditionally for any gateway row: reversing a confirmed gateway payment is a real
-    // refund action, out of scope for this endpoint.
-    const isClearedAnnualRenewalAwaitingCpdReview =
-      existingTransaction.txType === 'Annual_Renewal' && existingTransaction.clearedAt !== null;
-    if (existingTransaction.providerTransactionId && !(action === 'Paid' && isClearedAnnualRenewalAwaitingCpdReview)) {
-      return res.status(400).json({ error: 'Mobile Money payments are verified automatically by the payment gateway and cannot be manually cleared.' });
-    }
-
-    if (action === 'Paid' && existingTransaction.categoryActivationAssessmentId) {
-      const transaction = await settleCategoryActivation(transactionId, req.user.email);
-      return res.status(200).json({ message: 'New category annual fee verified. Membership credentials activated.', transaction });
-    }
-    const isFirstYearFee = existingTransaction.txType === 'First_Year_Fee';
-    const isApcUpgradeFee = existingTransaction.txType === 'Stamp_Fee' && !!existingTransaction.upgradeAssessmentId;
-    if (action === 'Paid' && isApcUpgradeFee) {
-      const transaction = await settleApcUpgradePayment(transactionId, req.user.email);
-      return res.status(200).json({ message: 'APC invoice payment verified. Assessment scheduling is available once all required fees are cleared; the upgrade requires council approval.', transaction });
-    }
-    let generatedMembershipId: string | null = null;
-    let generatedMembershipClass: string | null = null;
-
-    if (action === 'Paid' && isFirstYearFee && existingTransaction.application?.category && !existingTransaction.member.membershipId) {
-      const currentYear = new Date().getFullYear();
-      const certCode = getCertificateCode(existingTransaction.application.category.categoryCode);
-      const prefix = `RIQS-${currentYear}-${certCode}-`;
-      const lastMember = await prisma.member.findFirst({
-        where: { membershipId: { startsWith: prefix } },
-        orderBy: { membershipId: 'desc' }
-      });
-      const lastNumber = lastMember?.membershipId?.split('-').pop();
-      const nextNumber = lastNumber && !isNaN(Number(lastNumber)) ? Number(lastNumber) + 1 : 1;
-      generatedMembershipId = `${prefix}${String(nextNumber).padStart(4, '0')}`;
-      generatedMembershipClass = deriveMemberClass(existingTransaction.application.category.categoryCode);
-    }
-
-    // Pre-combined APC invoices must be reconciled before collecting/clearing them.
-    // A Professional/Technologist upgrade is settled through its assessment-linked invoice.
-    if (action === 'Paid' && ['Professional', 'Technologist'].includes(existingTransaction.application?.pendingUpgradeClass || '') && isFirstYearFee) {
-      return res.status(409).json({ error: 'This older upgrade invoice needs review by the Secretariat before payment can be verified. Please use the APC + Stamp Fee invoice.', code: 'LEGACY_UPGRADE_INVOICE' });
-    }
-    const pendingUpgrade = isFirstYearFee && existingTransaction.application?.pendingUpgradeClass === 'Associate'
-      ? existingTransaction.application : null;
-    let upgradeMembershipId: string | null = null;
-
-    if (action === 'Paid' && isFirstYearFee && pendingUpgrade && pendingUpgrade.pendingUpgradeCertCode) {
-      const currentYear = new Date().getFullYear();
-      upgradeMembershipId = await nextMembershipId(`RIQS-${currentYear}-${pendingUpgrade.pendingUpgradeCertCode}-`);
-    }
-
-    const transactionQueries: any[] = [
-      prisma.financialTransaction.update({
-        where: { id: transactionId },
-        data: {
-          status: action as TransactionStatus,
-          verifiedByEmail: req.user.email,
-          rejectionReason: rejectionReason || null,
-          clearedAt: action === 'Paid' ? new Date() : null
-        }
-      }),
-      prisma.auditLog.create({
-        data: {
-          memberId: existingTransaction.memberId,
-          actionByEmail: req.user.email,
-          actionType: 'PAYMENT_VERIFICATION',
-          details: `Transaction ${transactionId} marked as ${action}.`
-        }
-      })
-    ];
-
-    // Rejecting a manually-uploaded Processing Fee proof only ever updated the transaction row
-    // itself — Application.status was left untouched. For an application already past Draft
-    // (Under_Review/Pending_Approval — see submitApplication's Pending_Verification-accepting
-    // gate), that meant the applicant was never told anything was wrong at all: the application
-    // sat in limbo with a dead Failed fee forever, invisible on their own read-only application
-    // page (which only shows the payment prompt while status is Draft/Correction_Required), with
-    // no route back to re-upload. Send it back to Correction_Required here too — the same state
-    // handleReviewerAction/handleApproverDecision's ReturnForCorrection already puts a content
-    // correction into — with a reviewerNotes entry so the applicant sees exactly why (surfaced by
-    // getProfile's own Correction_Required statusHistory lookup, same mechanism as any other
-    // correction reason).
-    const applicationBeingReviewed = existingTransaction.application;
-    if (
-      existingTransaction.txType === 'Processing_Fee' &&
-      action === 'Failed' &&
-      applicationBeingReviewed &&
-      ['Under_Review', 'Pending_Approval'].includes(applicationBeingReviewed.status || '')
-    ) {
-      transactionQueries.push(
-        prisma.application.update({
-          where: { id: applicationBeingReviewed.id },
-          data: { status: 'Correction_Required', updatedAt: new Date() }
-        }),
-        prisma.applicationStatusHistory.create({
-          data: {
-            applicationId: applicationBeingReviewed.id,
-            changedByEmail: req.user.email,
-            oldStatus: applicationBeingReviewed.status,
-            newStatus: 'Correction_Required',
-            reviewerNotes: `Your processing fee payment proof was rejected: ${rejectionReason}. Please re-upload a valid proof of payment to continue.`
-          }
-        })
-      );
-    }
-
-    if (action === 'Paid' && (existingTransaction.txType === 'First_Year_Fee' || existingTransaction.txType === 'Annual_Renewal')) {
-      const now = new Date();
-      const effectiveExpiry = membershipPaymentExpiry(existingTransaction.member.membershipExpiresAt, existingTransaction.membershipCoverageUntil, existingTransaction.application?.approvedAt ?? now);
-      const canReactivate = existingTransaction.txType === 'Annual_Renewal' && existingTransaction.member.renewalDeactivatedAt && now < deactivationDate(renewalCycle(effectiveExpiry).dueAt);
-      transactionQueries.push(prisma.member.update({ where: { id: existingTransaction.memberId }, data: {
-        membershipExpiresAt: effectiveExpiry, ...(canReactivate ? { renewalDeactivatedAt: null } : {})
-      } }));
-      if (canReactivate) transactionQueries.push(prisma.auditLog.create({ data: {
-        memberId: existingTransaction.memberId, actionByEmail: req.user.email, actionType: 'RENEWAL_ACCOUNT_REACTIVATED', details: `Renewal invoice ${transactionId} cleared; account reactivated.`
-      } }));
-    }
-
-    if (generatedMembershipId && generatedMembershipClass) {
-      transactionQueries.push(
-        prisma.member.update({
-          where: { id: existingTransaction.memberId },
-          data: {
-            membershipId: generatedMembershipId,
-            membershipClass: generatedMembershipClass as any,
-            // Being Technologist/Professional no longer grants the Mentor role automatically —
-            // members now either apply (mentorApplicationController.requestMentorStatus) or an
-            // Admin/Approver promotes them directly from their profile.
-            updatedAt: new Date()
-          }
-        })
-      );
-    }
-
-    if (upgradeMembershipId && pendingUpgrade) {
-      transactionQueries.push(
-        prisma.member.update({
-          where: { id: existingTransaction.memberId },
-          data: {
-            membershipId: upgradeMembershipId,
-            membershipClass: pendingUpgrade.pendingUpgradeClass as any,
-            updatedAt: new Date()
-          }
-        }),
-        prisma.application.update({
-          where: { id: pendingUpgrade.id },
-          data: {
-            categoryId: pendingUpgrade.pendingUpgradeCategoryId!,
-            pendingUpgradeClass: null,
-            pendingUpgradeCategoryId: null,
-            pendingUpgradeCertCode: null,
-            pendingUpgradePromoteToMentor: false
-          }
-        }),
-        prisma.auditLog.create({
-          data: {
-            memberId: existingTransaction.memberId,
-            actionByEmail: req.user.email,
-            actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED',
-            details: `Upgrade invoice cleared. Membership upgraded to ${pendingUpgrade.pendingUpgradeClass}. New ID: ${upgradeMembershipId}.`
-          }
-        })
-      );
-
-    }
-
-    const [updatedTransaction] = await prisma.$transaction(transactionQueries);
-    if (action === 'Paid' && ['First_Year_Fee', 'Annual_Renewal'].includes(existingTransaction.txType)) {
-      await prepareNextRenewalInvoice(existingTransaction.memberId);
-    }
-
-    if (generatedMembershipId) {
-      try {
-        await sendMail(existingTransaction.member.email, 'membershipActivated', {
-          name: existingTransaction.member.fullName,
-          membershipId: generatedMembershipId,
-          category: existingTransaction.application?.category?.categoryName || ''
-        });
-      } catch (mailErr: any) {
-        console.warn('[Verify Payment] Membership activation email failed:', mailErr.message);
-      }
-    }
-
-    if (upgradeMembershipId && pendingUpgrade) {
-      try {
-        await sendMail(existingTransaction.member.email, 'membershipActivated', {
-          name: existingTransaction.member.fullName,
-          membershipId: upgradeMembershipId,
-          category: pendingUpgrade.pendingUpgradeCategory?.categoryName || ''
-        });
-      } catch (mailErr: any) {
-        console.warn('[Verify Payment] Upgrade activation email failed:', mailErr.message);
-      }
-    }
-
     if (action === 'Paid') {
-      try {
-        await issuePaymentReceipt(transactionId);
-      } catch (receiptErr: any) {
-        console.error('[Verify Payment] Receipt issuance failed:', receiptErr.message);
-      }
+      if (['First_Year_Fee', 'Stamp_Fee', 'Annual_Renewal'].includes(result.txType)) await prepareNextRenewalInvoice(result.memberId);
+      try { await issuePaymentReceipt(result.id); } catch (error: any) { console.error('[Payment receipt]', error.message); }
     }
-
-    // Manually-uploaded processing-fee proofs (bank slip / other method) no longer block
-    // application submission — the application enters the review queue immediately with the
-    // proof Pending_Verification (see applicantController.submitApplication), and is reviewed
-    // alongside it. Still notify the member of the outcome either way, since a Failed proof
-    // means their application is now under review with an unresolved fee they need to fix.
-    if (existingTransaction.txType === 'Processing_Fee' && (action === 'Paid' || action === 'Failed')) {
-      try {
-        await sendMail(
-          existingTransaction.member.email,
-          action === 'Paid' ? 'paymentProofCleared' : 'paymentProofFailed',
-          {
-            name: existingTransaction.member.fullName,
-            amount: Number(existingTransaction.amount).toLocaleString(),
-            currency: existingTransaction.currency,
-            categoryName: existingTransaction.application?.category?.categoryName || '',
-            rejectionReason: rejectionReason || 'The submitted proof could not be verified.'
-          }
-        );
-      } catch (mailErr: any) {
-        console.error('[Verify Payment] Proof-of-payment result email failed:', mailErr.message);
-      }
-    }
-
-    return res.status(200).json({ message: (generatedMembershipId || upgradeMembershipId)
-      ? 'Payment cleared and membership credentials issued.'
-      : `Payment ${action.toLowerCase()}.`, transaction: updatedTransaction });
+    if (candidate.status !== 'Paid') await notifyPaymentOutcome(result, action);
+    return res.status(200).json({ message: `Payment ${action.toLowerCase()}.`, transaction: result });
   } catch (error: any) {
-    console.error('[Verify Payment] Error:', error.message);
-    return res.status(500).json({ error: 'Internal server error verifying payment.' });
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    console.error('[Verify payment]', error.message);
+    return res.status(500).json({ error: 'Payment verification failed. Refresh its status before retrying.' });
   }
+}
+
+async function notifyPaymentOutcome(invoice: FinancialTransaction, action: string) {
+  try {
+    const member = await prisma.member.findUniqueOrThrow({ where: { id: invoice.memberId } });
+    const app = invoice.applicationId ? await prisma.application.findUnique({ where: { id: invoice.applicationId }, include: { category: true } }) : null;
+    if (invoice.txType === 'Processing_Fee' && ['Paid', 'Failed'].includes(action)) {
+      await sendMail(member.email, action === 'Paid' ? 'paymentProofCleared' : 'paymentProofFailed', {
+        name: member.fullName, amount: Number(invoice.amount).toLocaleString(), currency: invoice.currency,
+        categoryName: app?.category.categoryName || '', rejectionReason: invoice.rejectionReason || ''
+      });
+    } else if (action === 'Paid' && invoice.txType === 'First_Year_Fee' && member.membershipId) {
+      await sendMail(member.email, 'membershipActivated', { name: member.fullName, membershipId: member.membershipId, category: app?.category.categoryName || '' });
+    }
+  } catch (error: any) { console.warn('[Payment notification]', error.message); }
 }
 
 // 4. Admin: Get all payments queue (supports filtering by status, payment method, or all)
@@ -451,7 +225,9 @@ export async function getPendingPayments(req: AuthenticatedRequest, res: Respons
       { providerTransactionId: { contains: term, mode: 'insensitive' } }
     ]
   }));
-  const statusFilter: Prisma.FinancialTransactionWhereInput = (status === 'All' || status === 'all') ? {} : { status: status as TransactionStatus };
+  const statusFilter: Prisma.FinancialTransactionWhereInput = (status === 'All' || status === 'all') ? {}
+    : status === 'Pending_Verification' ? { OR: [{ status: 'Pending_Verification' }, { requiresPaymentReview: true }] }
+      : { status: status as TransactionStatus };
   // Just the two buckets staff actually care about: Online (went through the payment gateway
   // gateway — always tagged Mobile_Money) vs Offline (a manually-uploaded or admin-recorded
   // payment — Manual_Payment, Bank_Transfer, Card_Payment, Manual_Cash; anything that isn't
@@ -481,6 +257,7 @@ export async function getPendingPayments(req: AuthenticatedRequest, res: Respons
     AND: [methodFilter, ...searchFilters],
     ...(txType === 'All' ? {} : { txType: txType as TransactionType }),
     NOT: transactionId ? undefined : {
+      requiresPaymentReview: false,
       providerTransactionId: { not: null },
       status: 'Pending_Verification' as TransactionStatus,
       clearedAt: null
@@ -497,6 +274,7 @@ export async function getPendingPayments(req: AuthenticatedRequest, res: Respons
         skip,
         take,
         include: {
+          gatewayAttempts: { select: { providerReference: true, amount: true, currency: true, status: true, confirmedAt: true, createdAt: true }, orderBy: { createdAt: 'desc' } },
           member: { select: { fullName: true, email: true, isFellow: true, isHonorary: true, honors: true, membershipClass: true } },
           application: { select: { category: { select: { categoryName: true } } } }
         }
@@ -554,113 +332,57 @@ export async function getPendingPayments(req: AuthenticatedRequest, res: Respons
 // already in review keep their current stage when a failed fee is retried successfully.
 export async function initiateProcessingFeePayment(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-
   const { applicationId, mobilephone } = req.body;
-  if (!applicationId || !mobilephone) {
-    return res.status(400).json({ error: 'applicationId and mobilephone are required.' });
-  }
-
+  if (!applicationId || !mobilephone) return res.status(400).json({ error: 'applicationId and mobilephone are required.' });
   try {
-    const application = await prisma.application.findFirst({
-      where: {
-        id: applicationId,
-        memberId: req.user.id
-      },
-      include: { category: true, member: true }
+    const phone = validCollectionPhone(mobilephone);
+    const invoice = await withPaymentLock(req.user.id, async tx => {
+      const current = await processingFeeInvoice(tx, applicationId, req.user!.id);
+      if (current.status === 'Paid') return current;
+      assertInvoiceQuote(current, req.body.expectedAmount, req.body.expectedCurrency);
+      return reserveGatewayCollection(tx, current);
     });
+    if (invoice.status === 'Paid') return res.status(200).json({ status: 'Paid', transactionId: invoice.id, message: 'Processing fee already paid.' });
+    return await sendReservedCollection(res, invoice, phone);
+  } catch (error: any) {
+    return paymentInitiationError(res, error);
+  }
+}
 
-    const requiresFailedRetry = processingFeeRequiresFailedRetry(application?.status ?? null);
-    if (!application || !application.category || requiresFailedRetry === null) {
-      return res.status(404).json({ error: 'Application not found or not eligible for payment.' });
-    }
+export function validCollectionPhone(raw: unknown) {
+  if (typeof raw !== 'string') throw new PaymentError('A valid Mobile Money number is required.', 400);
+  const phone = paymentGateway.normalizePhoneNumber(raw);
+  if (!/^2507[2389]\d{7}$/.test(phone)) throw new PaymentError('Enter a valid MTN or Airtel Mobile Money number.', 400);
+  return phone;
+}
 
-    const fee = Number(application.category.processingFee || 0);
-    if (fee <= 0) {
-      return res.status(400).json({ error: 'This category has no processing fee — you can submit directly.' });
-    }
+export function paymentInitiationError(res: Response, error: any) {
+  if (error.status) return res.status(error.status).json({ error: error.message, transactionId: error.transactionId });
+  if (['P2002', 'P2034'].includes(error.code)) return res.status(409).json({ error: 'The invoice changed. Refresh before retrying.' });
+  console.error('[Payment initiation]', error.message);
+  return res.status(500).json({ error: 'Unable to prepare the payment. Refresh its status before retrying.' });
+}
 
-    // A processing fee cleared through ANY channel (including the manual upload/admin-clearance
-    // flow) counts as paid — don't make the member pay twice. Must match the CURRENT category's
-    // fee though: if they paid for one category then switched to a pricier one before submitting,
-    // that older payment doesn't cover the difference and shouldn't waive this one.
-    const clearedFee = await prisma.financialTransaction.findFirst({
-      where: { applicationId, txType: 'Processing_Fee', status: 'Paid', amount: fee }
+export async function sendReservedCollection(res: Response, invoice: FinancialTransaction, phone: string) {
+  try {
+    const member = await prisma.member.findUniqueOrThrow({ where: { id: invoice.memberId } });
+    const { data, httpStatus } = await paymentGateway.requestPayment({
+      amount: Number(invoice.amount), mobilephone: phone, requesttransactionid: invoice.providerTransactionId!,
+      payerCode: member.membershipId || member.id, payerNames: member.fullName, payerEmail: member.email
     });
-    if (clearedFee) {
-      return res.status(200).json({ status: 'Paid', transactionId: clearedFee.id, message: 'Processing fee already paid.' });
-    }
-
-    // Any unresolved payment for this same fee must block a new collection request,
-    // including manual proofs already waiting for staff verification.
-    const pendingFee = await prisma.financialTransaction.findFirst({
-      where: { applicationId, txType: 'Processing_Fee', status: 'Pending_Verification', amount: fee },
-      orderBy: { createdAt: 'desc' }
-    });
-    if (pendingFee) {
-      return res.status(409).json({
-        error: pendingFee.providerTransactionId
-          ? 'A payment request is already in progress for this application.'
-          : 'A processing fee payment is already awaiting verification for this application.',
-        ...(pendingFee.providerTransactionId ? { transactionId: pendingFee.id } : {})
-      });
-    }
-
-    // A submitted application may retry a rejected processing fee, but must not
-    // start a brand-new fee obligation while it is already in the review queue.
-    const failedFee = await prisma.financialTransaction.findFirst({
-      where: { applicationId, txType: 'Processing_Fee', status: 'Failed', amount: fee },
-      orderBy: { createdAt: 'desc' }
-    });
-    if (requiresFailedRetry && !failedFee) {
-      return res.status(409).json({ error: 'No failed processing fee for the current application category is available to retry.' });
-    }
-
-    const outstandingFee = failedFee || await prisma.financialTransaction.findFirst({
-      where: { applicationId, txType: 'Processing_Fee', status: 'Unpaid', amount: fee },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    const requesttransactionid = `PROC-${applicationId.slice(0, 8)}-${Date.now()}`;
-
-    const { data } = await paymentGateway.requestPayment({
-      amount: fee,
-      mobilephone: paymentGateway.normalizePhoneNumber(mobilephone),
-      requesttransactionid,
-      payerCode: application.member.membershipId || application.member.id,
-      payerNames: application.member.fullName,
-      payerEmail: application.member.email
-    });
-
     if (!data?.success) {
-      return res.status(422).json({ error: data?.message || 'Payment request was rejected by the mobile money gateway.', guidance: PAYMENT_RETRY_GUIDANCE });
+      // Server errors and uncertain responses retain their reservation for status reconciliation.
+      if (httpStatus >= 500 || Number(data?.responsecode) >= 500 || httpStatus === 408 || httpStatus === 429) {
+        return res.status(409).json({ error: 'The provider has not confirmed the outcome. Check this payment before retrying.', transactionId: invoice.id });
+      }
+      const failed = await applyGatewayFeeResult(invoice, 'FAILED', data?.message || 'The payment request was rejected.');
+      if (failed.status === 'Paid' || failed.clearedAt) return res.status(200).json({ status: 'Paid', transactionId: failed.id });
+      return res.status(422).json({ error: failed.rejectionReason, transactionId: failed.id, guidance: PAYMENT_RETRY_GUIDANCE });
     }
-
-    const txData = {
-      memberId: req.user.id,
-      applicationId,
-      amount: fee,
-      currency: application.category.currency || 'RWF',
-      txType: 'Processing_Fee' as TransactionType,
-      paymentMethod: 'Mobile_Money' as PaymentMethod,
-      transactionReference: requesttransactionid,
-      providerTransactionId: requesttransactionid,
-      status: 'Pending_Verification' as TransactionStatus,
-      rejectionReason: null,
-      receiptUrl: null,
-      cpdDocumentUrl: null,
-      verifiedByEmail: null,
-      clearedAt: null
-    };
-
-    const transaction = outstandingFee
-      ? await prisma.financialTransaction.update({ where: { id: outstandingFee.id }, data: txData })
-      : await prisma.financialTransaction.create({ data: txData });
-
-    return await respondToGatewayInitiation(res, transaction, data);
-  } catch (err: any) {
-    if (err?.status === 400) return res.status(400).json({ error: err.message });
-    console.error('[Initiate Processing Fee Payment] Error:', err.message);
-    return res.status(500).json({ error: 'Internal server error initiating payment.' });
+    return await respondToGatewayInitiation(res, invoice, data);
+  } catch (error: any) {
+    console.error('[Reserved collection]', error.message);
+    return res.status(409).json({ error: 'Payment confirmation is delayed. Check this payment before trying again.', transactionId: invoice.id });
   }
 }
 
@@ -698,6 +420,7 @@ export async function getProcessingFeePaymentStatus(req: AuthenticatedRequest, r
       transactionId: transaction.id,
       applicationId: transaction.applicationId,
       rejectionReason: transaction.rejectionReason,
+      awaitingReview: transaction.requiresPaymentReview || undefined,
       guidance: transaction.status === 'Failed' ? PAYMENT_RETRY_GUIDANCE : undefined
     });
   } catch (error: any) {
@@ -711,8 +434,8 @@ const GATEWAY_ENABLED_TX_TYPES: TransactionType[] = ['Processing_Fee', 'Annual_R
 
 // The full invoice and approved upgrade settle together for both manual verification and
 // gateway clearance. A failed activation leaves the operation available for a safe retry.
-async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: string) {
-  const result = await prisma.$transaction(async tx => {
+async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: string, paymentTx?: Prisma.TransactionClient) {
+  const settle = async (tx: Prisma.TransactionClient) => {
     const invoice = await tx.financialTransaction.findUniqueOrThrow({
       where: { id: transactionId },
       include: { member: true, application: { include: { pendingUpgradeCategory: true } } }
@@ -755,7 +478,9 @@ async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: 
     } });
     const paid = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { status: 'Paid', clearedAt: new Date(), rejectionReason: null, ...(verifiedByEmail ? { verifiedByEmail } : {}) } });
     return { invoice: paid, activated: true, settled: true, email: invoice.member.email, name: invoice.member.fullName, membershipId, category: app.pendingUpgradeCategory?.categoryName };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  };
+  const result = paymentTx ? await settle(paymentTx) : await prisma.$transaction(settle, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  if (paymentTx) return result.invoice;
   if (result.settled) await prepareNextRenewalInvoice(result.invoice.memberId);
   if (result.activated) {
     try {
@@ -771,8 +496,8 @@ async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: 
   return result.invoice;
 }
 
-async function settleCategoryActivation(transactionId: string, verifiedByEmail?: string) {
-  const result = await prisma.$transaction(async tx => {
+async function settleCategoryActivation(transactionId: string, verifiedByEmail?: string, paymentTx?: Prisma.TransactionClient) {
+  const settle = async (tx: Prisma.TransactionClient) => {
     const invoice = await tx.financialTransaction.findUniqueOrThrow({ where: { id: transactionId }, include: { member: true, application: true } });
     if (invoice.status === 'Paid') return { invoice, settled: false };
     if (invoice.status !== 'Pending_Verification' || !invoice.categoryActivationAssessmentId || !invoice.application) throw new Error('Category annual fee is not awaiting verification.');
@@ -793,7 +518,9 @@ async function settleCategoryActivation(transactionId: string, verifiedByEmail?:
     const paid = await tx.financialTransaction.update({ where: { id: invoice.id }, data: { membershipYears: 1, membershipCoverageUntil: categoryCoverage, status: 'Paid', clearedAt: new Date(), rejectionReason: null, ...(verifiedByEmail ? { verifiedByEmail } : {}) } });
     await tx.auditLog.create({ data: { memberId: invoice.memberId, actionByEmail: verifiedByEmail || 'system@riqs.rw', actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED', details: `New category annual fee ${invoice.transactionReference} verified; credentials ${membershipId} activated.` } });
     return { invoice: paid, settled: true };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000 });
+  };
+  const result = paymentTx ? await settle(paymentTx) : await prisma.$transaction(settle, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000 });
+  if (paymentTx) return result.invoice;
   if (result.settled) await prepareNextRenewalInvoice(result.invoice.memberId);
   if (result.settled) { try { await issuePaymentReceipt(result.invoice.id); } catch (error) { console.error('[Category activation] Receipt delivery failed'); } }
   return result.invoice;
@@ -815,73 +542,102 @@ async function settleCategoryActivation(transactionId: string, verifiedByEmail?:
 //
 // A non-final status (still pending gateway-side) is a no-op — the row is left untouched.
 export async function applyGatewayFeeResult(
-  transaction: { id: string; txType: TransactionType; applicationId: string | null; memberId: string },
+  transaction: { id: string; txType: TransactionType; applicationId: string | null; memberId: string; providerTransactionId?: string | null },
   gatewayStatus?: string,
   gatewayStatusDesc?: string
 ) {
   const outcome = paymentOutcome(gatewayStatus);
-  const isSuccess = outcome === 'success';
-  const isFailure = outcome === 'failure';
-
-  if (!isSuccess && !isFailure) {
-    return prisma.financialTransaction.findUniqueOrThrow({ where: { id: transaction.id } });
-  }
-
-  if (isSuccess && transaction.txType === 'First_Year_Fee') {
-    const current = await prisma.financialTransaction.findUnique({ where: { id: transaction.id } });
-    if (current?.categoryActivationAssessmentId) return settleCategoryActivation(transaction.id);
-  }
-  if (isSuccess && transaction.txType === 'Stamp_Fee') {
-    return settleApcUpgradePayment(transaction.id);
-  }
-
-  const awaitsCpdReview = isSuccess && transaction.txType === 'Annual_Renewal';
-
-  const updated = await prisma.financialTransaction.update({
-    where: { id: transaction.id },
-    data: isSuccess
-      ? (awaitsCpdReview
-          ? { clearedAt: new Date(), rejectionReason: null } // status stays Pending_Verification
-          : { status: 'Paid', clearedAt: new Date(), rejectionReason: null })
-      : { status: 'Failed', rejectionReason: gatewayStatusDesc || 'Payment was not completed.' }
-  });
-
-  if (isSuccess && updated.txType === 'Processing_Fee' && updated.applicationId) {
-    try {
-      // Student Member applications (teacher-registered) skip the Reviewer phase entirely and
-      // go straight to Pending_Approval — finalizeApplicationSubmission doesn't know that
-      // shortcut, so route those through the teacher-flow's own finalizer instead.
-      const app = await prisma.application.findUnique({
-        where: { id: updated.applicationId },
-        select: { category: { select: { categoryName: true } } }
-      });
-      const isStudentApplication = app?.category?.categoryName?.toLowerCase().includes('student');
-      if (isStudentApplication) {
-        await finalizeStudentApplicationSubmission(updated.applicationId);
-      } else {
-        await finalizeApplicationSubmission(updated.applicationId);
+  if (outcome === 'pending') return prisma.financialTransaction.findUniqueOrThrow({ where: { id: transaction.id } });
+  const result = await withPaymentLock(transaction.memberId, async tx => {
+    const invoice = await tx.financialTransaction.findUniqueOrThrow({ where: { id: transaction.id } });
+    const reference = transaction.providerTransactionId || invoice.providerTransactionId;
+    const attempt = reference ? await tx.gatewayPaymentAttempt.findUnique({ where: { providerReference: reference } }) : null;
+    if (!attempt || attempt.transactionId !== invoice.id) throw new Error('The gateway attempt could not be matched to its invoice.');
+    if (attempt.status === 'Paid' && ['REVERSED', 'REFUNDED'].includes((gatewayStatus || '').trim().toUpperCase())) {
+      // A reversal differs from a delayed failure notice: preserve the original
+      // confirmation, but require Finance to reconcile the subsequent movement.
+      const details = JSON.stringify({ invoiceId: invoice.id, providerReference: reference, status: gatewayStatus!.trim().toUpperCase() });
+      const recorded = await tx.auditLog.findFirst({ where: { memberId: invoice.memberId, actionType: 'GATEWAY_REVERSAL_REVIEW', details } });
+      if (!recorded) await tx.auditLog.create({ data: {
+        memberId: invoice.memberId, actionByEmail: 'system@riqs.rw', actionType: 'GATEWAY_REVERSAL_REVIEW', details
+      } });
+      return { invoice: await tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+        status: 'Refunded',
+        requiresPaymentReview: true,
+        rejectionReason: 'The provider reported a reversal or refund after confirming this payment. Finance reconciliation is required.'
+      } }), confirmed: false };
+    }
+    if (attempt.status === 'Paid') return { invoice, confirmed: !invoice.requiresPaymentReview };
+    if (outcome === 'failure') {
+      if (attempt.status !== 'Failed') {
+        await tx.gatewayPaymentAttempt.update({ where: { id: attempt.id }, data: { status: 'Failed', failureReason: gatewayStatusDesc || 'Payment was not completed.' } });
+        await tx.auditLog.create({ data: {
+          memberId: invoice.memberId, actionByEmail: 'system@riqs.rw', actionType: 'GATEWAY_PAYMENT_FAILED',
+          details: JSON.stringify({ invoiceId: invoice.id, providerReference: reference, reason: gatewayStatusDesc || 'Payment was not completed.' })
+        } });
       }
-    } catch (finalizeErr: any) {
-      console.error('[Payment Gateway] Auto-finalize after payment failed:', finalizeErr.message);
+      // An older attempt cannot change a later attempt, a manual proof, or a paid invoice.
+      if (invoice.status === 'Pending_Verification' && !invoice.clearedAt && invoice.providerTransactionId === reference) {
+        return { invoice: await tx.financialTransaction.update({ where: { id: invoice.id }, data: { status: 'Failed', rejectionReason: gatewayStatusDesc || 'Payment was not completed.' } }), confirmed: false };
+      }
+      return { invoice, confirmed: false };
     }
-  }
-
-  if (isSuccess && updated.txType === 'First_Year_Fee') {
-    try {
-      await finalizeFirstYearFeeGatewayClearance(updated.id);
-    } catch (upgradeErr: any) {
-      console.error('[Payment Gateway] First-year fee membership activation failed:', upgradeErr.message);
+    const paidAt = new Date();
+    await tx.gatewayPaymentAttempt.update({ where: { id: attempt.id }, data: { status: 'Paid', confirmedAt: paidAt, failureReason: null } });
+    const alreadyPaid = invoice.status === 'Paid' || Boolean(invoice.clearedAt);
+    const pendingManualProof = invoice.status === 'Pending_Verification' && !invoice.providerTransactionId && Boolean(invoice.receiptUrl);
+    const matchesInvoice = Number(attempt.amount) === Number(invoice.amount) && attempt.currency === invoice.currency;
+    await tx.auditLog.create({ data: {
+      memberId: invoice.memberId, actionByEmail: 'system@riqs.rw',
+      actionType: alreadyPaid ? 'DUPLICATE_GATEWAY_PAYMENT_REVIEW' : pendingManualProof ? 'GATEWAY_WITH_MANUAL_PROOF_REVIEW' : matchesInvoice ? 'GATEWAY_PAYMENT_CONFIRMED' : 'GATEWAY_AMOUNT_REVIEW',
+      details: JSON.stringify({ invoiceId: invoice.id, providerReference: reference, amount: String(attempt.amount), currency: attempt.currency })
+    } });
+    if (alreadyPaid) {
+      return { invoice: await tx.financialTransaction.update({ where: { id: invoice.id }, data: { requiresPaymentReview: true } }), confirmed: false };
     }
-  }
-
-  if (isSuccess) {
-    try {
-      await issuePaymentReceipt(updated.id);
-    } catch (receiptErr: any) {
-      console.error('[Payment Gateway] Receipt issuance failed:', receiptErr.message);
+    if (pendingManualProof) {
+      return { invoice: await tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+        status: 'Pending_Verification', clearedAt: paidAt, providerTransactionId: reference, requiresPaymentReview: true,
+        rejectionReason: 'The provider confirmed payment after a separate manual proof was submitted. Secretariat reconciliation is required.'
+      } }), confirmed: false };
     }
+    if (!matchesInvoice) {
+      return { invoice: await tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+        status: 'Pending_Verification', providerTransactionId: reference, requiresPaymentReview: true,
+        rejectionReason: 'Payment received for a different invoice total. Secretariat reconciliation is required.'
+      } }), confirmed: false };
+    }
+    if (invoice.txType === 'Stamp_Fee' || invoice.categoryActivationAssessmentId) {
+      // These settlements atomically update their assessment and category activation below.
+      const settling = await tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+        status: 'Pending_Verification', providerTransactionId: reference, paymentMethod: 'Mobile_Money', rejectionReason: null
+      } });
+      return { invoice: settling, confirmed: true };
+    }
+    const updated = await tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+      status: invoice.txType === 'Annual_Renewal' ? 'Pending_Verification' : 'Paid',
+      clearedAt: paidAt, rejectionReason: null, providerTransactionId: reference, paymentMethod: 'Mobile_Money'
+    } });
+    if (invoice.txType === 'First_Year_Fee') await finalizeFirstYearFeeGatewayClearance(updated.id, tx);
+    return { invoice: updated, confirmed: true, newlySettled: true };
+  });
+  let updated = result.invoice;
+  if (!result.confirmed) return updated;
+  if (updated.status === 'Pending_Verification' && !updated.clearedAt) {
+    if (updated.txType === 'Stamp_Fee') return settleApcUpgradePayment(updated.id);
+    if (updated.categoryActivationAssessmentId) return settleCategoryActivation(updated.id);
   }
-
+  if (updated.txType === 'Processing_Fee' && updated.status === 'Paid' && updated.applicationId) {
+    const app = await prisma.application.findUnique({ where: { id: updated.applicationId }, select: { category: { select: { categoryName: true } } } });
+    if (app?.category.categoryName.toLowerCase().includes('student')) await finalizeStudentApplicationSubmission(updated.applicationId);
+    else await finalizeApplicationSubmission(updated.applicationId);
+  }
+  if (['First_Year_Fee', 'Stamp_Fee'].includes(updated.txType) && updated.status === 'Paid') await prepareNextRenewalInvoice(updated.memberId);
+  if ('newlySettled' in result && result.newlySettled && updated.txType === 'First_Year_Fee') await notifyPaymentOutcome(updated, 'Paid');
+  if (updated.status === 'Paid' || updated.clearedAt) {
+    try { await issuePaymentReceipt(updated.id); }
+    catch (error: any) { console.error('[Payment receipt]', error.message); }
+  }
   return updated;
 }
 
@@ -893,7 +649,7 @@ async function respondToGatewayInitiation(
 ) {
   const outcome = paymentOutcome(gatewayResult.status);
   const updated = outcome === 'pending'
-    ? transaction
+    ? await prisma.financialTransaction.findUniqueOrThrow({ where: { id: transaction.id } })
     : await applyGatewayFeeResult(transaction, gatewayResult.status, gatewayResult.statusdesc);
 
   if (updated.status === 'Failed') {
@@ -915,14 +671,10 @@ async function respondToGatewayInitiation(
   });
 }
 
-// Mirrors the First_Year_Fee branch of verifyPayment's manual-clearance logic (membership ID
-// issuance for a brand-new member, or activating a pending mentorship/APC upgrade), for a
-// payment that cleared automatically through the Mobile Money gateway instead of an admin
-// action. Kept as its own copy rather than shared with verifyPayment: that function weaves
-// its version into one $transaction batch alongside the admin's own audit trail entry, which
-// doesn't apply here.
-async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
-  const transaction = await prisma.financialTransaction.findUnique({
+// Manual verification and gateway confirmation activate the membership inside the same
+// transaction that clears the invoice, while holding the member payment lock.
+async function finalizeFirstYearFeeGatewayClearance(transactionId: string, tx: Prisma.TransactionClient) {
+  const transaction = await tx.financialTransaction.findUnique({
     where: { id: transactionId },
     include: {
       member: true,
@@ -940,13 +692,8 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
     const currentYear = new Date().getFullYear();
     const certCode = getCertificateCode(application.category.categoryCode);
     const prefix = `RIQS-${currentYear}-${certCode}-`;
-    const lastMember = await prisma.member.findFirst({
-      where: { membershipId: { startsWith: prefix } },
-      orderBy: { membershipId: 'desc' }
-    });
-    const lastNumber = lastMember?.membershipId?.split('-').pop();
-    const nextNumber = lastNumber && !isNaN(Number(lastNumber)) ? Number(lastNumber) + 1 : 1;
-    generatedMembershipId = `${prefix}${String(nextNumber).padStart(4, '0')}`;
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${prefix}))::text AS locked`;
+    generatedMembershipId = await nextMembershipId(prefix, tx);
     generatedMembershipClass = deriveMemberClass(application.category.categoryCode);
   }
 
@@ -954,22 +701,22 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
   let upgradeMembershipId: string | null = null;
   if (pendingUpgrade && pendingUpgrade.pendingUpgradeCertCode) {
     const currentYear = new Date().getFullYear();
-    upgradeMembershipId = await nextMembershipId(`RIQS-${currentYear}-${pendingUpgrade.pendingUpgradeCertCode}-`);
+    upgradeMembershipId = await nextMembershipId(`RIQS-${currentYear}-${pendingUpgrade.pendingUpgradeCertCode}-`, tx);
   }
 
-  const ops: any[] = [prisma.member.update({ where: { id: member.id }, data: {
+  const ops: any[] = [tx.member.update({ where: { id: member.id }, data: {
     membershipExpiresAt: membershipPaymentExpiry(member.membershipExpiresAt, transaction.membershipCoverageUntil, application.approvedAt ?? transaction.clearedAt ?? new Date())
   } })];
   // A callback from a legacy collection already in flight must retain received funds
   // without silently activating an unpaid APC upgrade or generating a later bill.
   if (['Professional', 'Technologist'].includes(application.pendingUpgradeClass || '')) {
-    ops.push(prisma.auditLog.create({ data: { memberId: member.id, actionByEmail: 'system@riqs.rw',
+    ops.push(tx.auditLog.create({ data: { memberId: member.id, actionByEmail: 'system@riqs.rw',
       actionType: 'LEGACY_UPGRADE_PAYMENT_RECORDED', details: `Legacy payment ${transaction.id} received. Upgrade awaits reconciliation with its APC invoice; no additional invoice generated.` } }));
   }
 
 
   if (generatedMembershipId && generatedMembershipClass) {
-    ops.push(prisma.member.update({
+    ops.push(tx.member.update({
       where: { id: member.id },
       data: {
         membershipId: generatedMembershipId,
@@ -984,7 +731,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
 
   if (upgradeMembershipId && pendingUpgrade) {
     ops.push(
-      prisma.member.update({
+      tx.member.update({
         where: { id: member.id },
         data: {
           membershipId: upgradeMembershipId,
@@ -992,7 +739,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
           updatedAt: new Date()
         }
       }),
-      prisma.application.update({
+      tx.application.update({
         where: { id: pendingUpgrade.id },
         data: {
           categoryId: pendingUpgrade.pendingUpgradeCategoryId!,
@@ -1002,7 +749,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
           pendingUpgradePromoteToMentor: false
         }
       }),
-      prisma.auditLog.create({
+      tx.auditLog.create({
         data: {
           memberId: member.id,
           actionByEmail: member.email,
@@ -1014,34 +761,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string) {
 
   }
 
-  if (ops.length > 0) {
-    await prisma.$transaction(ops);
-    await prepareNextRenewalInvoice(member.id);
-  }
-
-  if (generatedMembershipId) {
-    try {
-      await sendMail(member.email, 'membershipActivated', {
-        name: member.fullName,
-        membershipId: generatedMembershipId,
-        category: application.category?.categoryName || ''
-      });
-    } catch (mailErr: any) {
-      console.warn('[Payment Gateway] Membership activation email failed:', mailErr.message);
-    }
-  }
-
-  if (upgradeMembershipId && pendingUpgrade) {
-    try {
-      await sendMail(member.email, 'membershipActivated', {
-        name: member.fullName,
-        membershipId: upgradeMembershipId,
-        category: pendingUpgrade.pendingUpgradeCategory?.categoryName || ''
-      });
-    } catch (mailErr: any) {
-      console.warn('[Payment Gateway] Upgrade activation email failed:', mailErr.message);
-    }
-  }
+  for (const operation of ops) await operation;
 }
 
 // Called by receivePaymentCallback once the gateway reports the final
@@ -1053,10 +773,30 @@ export async function resolveProcessingFeePaymentByProviderId(
   gatewayStatus?: string,
   gatewayStatusDesc?: string
 ) {
-  const transaction = await prisma.financialTransaction.findUnique({ where: { providerTransactionId: requesttransactionid } });
-  if (!transaction || !GATEWAY_ENABLED_TX_TYPES.includes(transaction.txType)) return null;
-  if (transaction.status !== 'Pending_Verification' || transaction.clearedAt) return transaction;
-  return applyGatewayFeeResult(transaction, gatewayStatus, gatewayStatusDesc);
+  const attempt = await prisma.gatewayPaymentAttempt.findUnique({
+    where: { providerReference: requesttransactionid }, include: { transaction: true }
+  });
+  if (!attempt || !GATEWAY_ENABLED_TX_TYPES.includes(attempt.transaction.txType)) return null;
+  const isReversal = ['REVERSED', 'REFUNDED'].includes((gatewayStatus || '').trim().toUpperCase());
+  if (attempt.status === 'Paid' && (attempt.transaction.status === 'Paid' || attempt.transaction.clearedAt)
+    && attempt.transaction.txType !== 'Processing_Fee' && !isReversal) return attempt.transaction;
+  return applyGatewayFeeResult({ ...attempt.transaction, providerTransactionId: requesttransactionid }, gatewayStatus, gatewayStatusDesc);
+}
+
+// Maintenance recovers confirmations when both the member's browser and webhooks are absent.
+export async function reconcilePendingGatewayPayments() {
+  const attempts = await prisma.gatewayPaymentAttempt.findMany({
+    where: { status: 'Pending_Verification' },
+    orderBy: [{ lastCheckedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
+    take: 100
+  });
+  for (const attempt of attempts) {
+    try {
+      await prisma.gatewayPaymentAttempt.update({ where: { id: attempt.id }, data: { lastCheckedAt: new Date() } });
+      const { data } = await paymentGateway.getTransactionStatus({ requesttransactionid: attempt.providerReference });
+      if (data?.success && data.status) await resolveProcessingFeePaymentByProviderId(attempt.providerReference, data.status, data.statusdesc);
+    } catch (error: any) { console.warn('[Gateway reconciliation]', attempt.providerReference, error.message); }
+  }
 }
 
 // 7. Member-initiated Annual Renewal payment via the same Mobile Money gateway used for the
@@ -1065,55 +805,22 @@ export async function resolveProcessingFeePaymentByProviderId(
 // submitted/approved) rather than gated behind an in-progress Draft application.
 export async function initiateAnnualRenewalPayment(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-
-  const { mobilephone, cpdDocumentUrl } = req.body;
-  if (!mobilephone) {
-    return res.status(400).json({ error: 'mobilephone is required.' });
-  }
-  // The CPD/Annual Report is a renewal requirement regardless of how the fee itself is paid
-  // (the manual receipt-upload path already enforces this on submitPayment) — attach it here
-  // too so it's on the transaction for the Admin Assistant to review once the gateway confirms
-  // payment, instead of the payment silently skipping that check.
-  if (!cpdDocumentUrl) {
-    return res.status(400).json({ error: 'cpdDocumentUrl is required — upload your CPD/Annual Report before paying.' });
-  }
-
   try {
-    const bundledUpgrade = await prisma.financialTransaction.findFirst({ where: {
-      memberId: req.user.id, upgradeAssessmentId: { not: null }, membershipYears: { gt: 0 },
-      status: { in: ['Unpaid', 'Failed', 'Pending_Verification'] }
-    } });
-    if (bundledUpgrade) return res.status(409).json({ error: 'Your outstanding membership year is included in your APC + Stamp Fee invoice. Please pay that invoice.' });
-    const member = await prisma.member.findUnique({ where: { id: req.user.id } });
-    if (!member) return res.status(404).json({ error: 'Member not found.' });
-
-    const outstandingFee = await ensureMemberRenewalInvoice(req.user.id);
-    if (!['Unpaid', 'Failed'].includes(outstandingFee.status || '')) return res.status(409).json({ error: 'This renewal invoice is already paid or awaiting verification.', transactionId: outstandingFee.id });
-    const fee = Number(outstandingFee.amount);
-    if (req.body.expectedAmount !== undefined && Number(req.body.expectedAmount) !== fee) return res.status(409).json({ error: `The renewal invoice is now ${fee.toLocaleString()} ${outstandingFee.currency}, including late fees. Refresh and review the current total before paying.` });
-    if (outstandingFee.currency !== 'RWF') return res.status(400).json({ error: 'Please use bank transfer for this invoice currency.' });
-    const requesttransactionid = `RENEW-${req.user.id.slice(0, 8)}-${Date.now()}`;
-    const reserved = await prisma.financialTransaction.updateMany({ where: { id: outstandingFee.id, amount: outstandingFee.amount, status: { in: ['Unpaid', 'Failed'] } }, data: {
-      paymentMethod: 'Mobile_Money', transactionReference: requesttransactionid, providerTransactionId: requesttransactionid,
-      status: 'Pending_Verification', rejectionReason: null, cpdDocumentUrl: cpdDocumentUrl as string
-    } });
-    if (!reserved.count) return res.status(409).json({ error: 'The renewal invoice changed or a payment is already in progress. Refresh and try again.' });
-    const { data } = await paymentGateway.requestPayment({
-      amount: fee, mobilephone: paymentGateway.normalizePhoneNumber(mobilephone), requesttransactionid,
-      payerCode: member.membershipId || member.id, payerNames: member.fullName, payerEmail: member.email
+    const phone = validCollectionPhone(req.body.mobilephone);
+    const renewal = await ensureMemberRenewalInvoice(req.user.id);
+    const invoice = await withPaymentLock(req.user.id, async tx => {
+      const current = await tx.financialTransaction.findUniqueOrThrow({ where: { id: renewal.id } });
+      if (req.body.transactionId && req.body.transactionId !== current.id) throw new PaymentError('Select the current renewal invoice.');
+      await assertPaymentDocument(tx, req.body.cpdDocumentUrl, current.applicationId);
+      assertInvoiceQuote(current, req.body.expectedAmount, req.body.expectedCurrency);
+      const bundled = await tx.financialTransaction.findFirst({ where: {
+        memberId: req.user!.id, upgradeAssessmentId: { not: null }, membershipYears: { gt: 0 }, status: { in: ['Unpaid', 'Failed', 'Pending_Verification'] }
+      } });
+      if (bundled) throw new PaymentError('Your outstanding membership year is included in your APC + Stamp Fee invoice.');
+      return reserveGatewayCollection(tx, current, req.body.cpdDocumentUrl);
     });
-    if (!data?.success) {
-      await prisma.financialTransaction.updateMany({ where: { id: outstandingFee.id, providerTransactionId: requesttransactionid, status: 'Pending_Verification', clearedAt: null }, data: { status: 'Failed', rejectionReason: data?.message || 'Payment request rejected.' } });
-      return res.status(422).json({ error: data?.message || 'Payment request was rejected by the mobile money gateway.', guidance: PAYMENT_RETRY_GUIDANCE });
-    }
-    const transaction = await prisma.financialTransaction.findUniqueOrThrow({ where: { id: outstandingFee.id } });
-    return await respondToGatewayInitiation(res, transaction, data);
-  } catch (err: any) {
-    if (err?.status) return res.status(err.status).json({ error: err.message });
-    if (['P2002', 'P2034'].includes(err.code)) return res.status(409).json({ error: 'The renewal invoice changed. Refresh and try again.' });
-    console.error('[Initiate Annual Renewal Payment] Error:', err.message);
-    return res.status(500).json({ error: 'Internal server error initiating payment.' });
-  }
+    return await sendReservedCollection(res, invoice, phone);
+  } catch (error: any) { return paymentInitiationError(res, error); }
 }
 
 // 8. Member polls this to find out whether their Annual Renewal payment has cleared —
@@ -1154,7 +861,7 @@ export async function getAnnualRenewalPaymentStatus(req: AuthenticatedRequest, r
       // The payment cleared through the gateway but this fee type always still needs an
       // Admin/Admin Assistant to confirm the member's CPD/Annual Report before the renewal
       // is complete — see applyGatewayFeeResult.
-      awaitingReview: transaction.status === 'Pending_Verification' && Boolean(transaction.clearedAt)
+      awaitingReview: transaction.requiresPaymentReview || (transaction.status === 'Pending_Verification' && Boolean(transaction.clearedAt))
     });
   } catch (error: any) {
     console.error('[Annual Renewal Status] Error:', error.message);
@@ -1177,77 +884,30 @@ export async function initiateUpgradeFeePayment(req: AuthenticatedRequest, res: 
 }
 async function initiateOutstandingFeePayment(req: AuthenticatedRequest, res: Response, txType: 'First_Year_Fee' | 'Stamp_Fee') {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-
-  const { mobilephone } = req.body;
-  if (!mobilephone) {
-    return res.status(400).json({ error: 'mobilephone is required.' });
-  }
-
-  if (txType === 'Stamp_Fee' && !req.body.transactionId) return res.status(400).json({ error: 'transactionId is required.' });
   try {
-    const member = await prisma.member.findUnique({ where: { id: req.user.id } });
-    if (!member) return res.status(404).json({ error: 'Member not found.' });
-
-    const alreadyInProgress = await prisma.financialTransaction.findFirst({
-      where: { memberId: req.user.id, txType, status: 'Pending_Verification', providerTransactionId: { not: null } }
-    });
-    if (alreadyInProgress) {
-      return res.status(409).json({
-        error: 'A payment request is already in progress.',
-        transactionId: alreadyInProgress.id
-      });
-    }
-
-    let outstandingFee = await prisma.financialTransaction.findFirst({
-      where: { memberId: req.user.id, txType, status: { in: ['Unpaid', 'Failed'] }, ...(txType === 'Stamp_Fee' ? { id: req.body.transactionId, upgradeAssessmentId: { not: null } } : {}) },
-      orderBy: { createdAt: 'desc' }
-    });
-    if (!outstandingFee) {
-      return res.status(400).json({ error: 'No outstanding invoice found for your account.' });
-    }
-
-    if (txType === 'Stamp_Fee' && outstandingFee.renewalBaseAmount != null) outstandingFee = await prisma.$transaction(tx => refreshRenewalInvoice(tx, outstandingFee!, new Date()), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    if (txType === 'Stamp_Fee' && outstandingFee.currency !== 'RWF') return res.status(400).json({ error: 'Please use bank transfer for this invoice currency.' });
-    if (txType === 'First_Year_Fee' && !outstandingFee.categoryActivationAssessmentId && outstandingFee.applicationId) {
-      const pending = await prisma.application.findUnique({ where: { id: outstandingFee.applicationId } });
-      if (['Professional', 'Technologist'].includes(pending?.pendingUpgradeClass || '')) {
-        return res.status(409).json({ error: 'This older upgrade invoice needs review by the Secretariat. Please use the APC + Stamp Fee invoice.', code: 'LEGACY_UPGRADE_INVOICE' });
+    const phone = validCollectionPhone(req.body.mobilephone);
+    if (!req.body.transactionId) throw new PaymentError('Select the invoice you want to pay.', 400);
+    const invoice = await withPaymentLock(req.user.id, async tx => {
+      let current = await tx.financialTransaction.findFirst({ where: { id: req.body.transactionId, memberId: req.user!.id, txType } });
+      if (!current) throw new PaymentError('The selected invoice is unavailable.', 404);
+      if (current.renewalBaseAmount != null) current = await refreshRenewalInvoice(tx, current, new Date());
+      assertInvoiceQuote(current, req.body.expectedAmount, req.body.expectedCurrency);
+      if (txType === 'Stamp_Fee' && !current.upgradeAssessmentId) throw new PaymentError('An assessment-linked APC invoice is required.', 400);
+      if (txType === 'First_Year_Fee') {
+        const app = current.applicationId ? await tx.application.findUnique({ where: { id: current.applicationId } }) : null;
+        if (!app || app.memberId !== req.user!.id || app.status !== 'Approved') throw new PaymentError('This application is not ready for membership payment.');
+        if (!current.categoryActivationAssessmentId && ['Professional', 'Technologist'].includes(app.pendingUpgradeClass || '')) {
+          throw new PaymentError('Please use the APC + Stamp Fee invoice for this upgrade.');
+        }
+        const bundled = await tx.financialTransaction.findFirst({ where: {
+          memberId: req.user!.id, upgradeAssessmentId: { not: null }, membershipYears: { gt: 0 }, status: { in: ['Unpaid', 'Failed', 'Pending_Verification'] }
+        } });
+        if (bundled) throw new PaymentError('Your outstanding membership year is included in your APC + Stamp Fee invoice.');
       }
-    }
-    const fee = Number(outstandingFee.amount);
-    if (req.body.expectedAmount !== undefined && Number(req.body.expectedAmount) !== fee) return res.status(409).json({ error: 'The invoice total changed, including any late renewal fees. Refresh and review it before paying.' });
-    const requesttransactionid = `${txType === 'Stamp_Fee' ? 'APC' : 'FYF'}-${req.user.id.slice(0, 8)}-${Date.now()}`;
-
-    const { data } = await paymentGateway.requestPayment({
-      amount: fee,
-      mobilephone: paymentGateway.normalizePhoneNumber(mobilephone),
-      requesttransactionid,
-      payerCode: member.membershipId || member.id,
-      payerNames: member.fullName,
-      payerEmail: member.email
+      return reserveGatewayCollection(tx, current);
     });
-
-    if (!data?.success) {
-      return res.status(422).json({ error: data?.message || 'Payment request was rejected by the mobile money gateway.', guidance: PAYMENT_RETRY_GUIDANCE });
-    }
-
-    const transaction = await prisma.financialTransaction.update({
-      where: { id: outstandingFee.id },
-      data: {
-        paymentMethod: 'Mobile_Money',
-        transactionReference: requesttransactionid,
-        providerTransactionId: requesttransactionid,
-        status: 'Pending_Verification',
-        rejectionReason: null
-      }
-    });
-
-    return await respondToGatewayInitiation(res, transaction, data);
-  } catch (err: any) {
-    if (err?.status === 400) return res.status(400).json({ error: err.message });
-    console.error('[Initiate First Year Fee Payment] Error:', err.message);
-    return res.status(500).json({ error: 'Internal server error initiating payment.' });
-  }
+    return await sendReservedCollection(res, invoice, phone);
+  } catch (error: any) { return paymentInitiationError(res, error); }
 }
 
 // 10. Member polls this to find out whether their First Year Fee payment has cleared —
@@ -1287,6 +947,7 @@ async function getOutstandingFeePaymentStatus(req: AuthenticatedRequest, res: Re
       status: transaction.status,
       transactionId: transaction.id,
       rejectionReason: transaction.rejectionReason,
+      awaitingReview: transaction.requiresPaymentReview || undefined,
       guidance: transaction.status === 'Failed' ? PAYMENT_RETRY_GUIDANCE : undefined
     });
   } catch (error: any) {
@@ -1329,27 +990,41 @@ export async function getTransactionStatus(req: AuthenticatedRequest, res: Respo
 }
 
 export async function requestGatewayPayment(req: AuthenticatedRequest, res: Response) {
-  const { amount, mobilephone, requesttransactionid } = req.body;
-
-  if (!amount || !mobilephone || !requesttransactionid) {
-    return res.status(400).json({ error: 'amount, mobilephone and requesttransactionid are required.' });
+  if (!req.user || !['admin', 'admin_assistant', 'finance'].includes(req.user.role.toLowerCase())) {
+    return res.status(403).json({ error: 'A finance staff account is required.' });
   }
-
   try {
-    const { httpStatus, data } = await paymentGateway.requestPayment({
-      amount, mobilephone, requesttransactionid
+    const phone = validCollectionPhone(req.body.mobilephone);
+    if (!req.body.transactionId) throw new PaymentError('Select an invoice before requesting a collection.', 400);
+    const candidate = await prisma.financialTransaction.findUnique({ where: { id: req.body.transactionId } });
+    if (!candidate || !GATEWAY_ENABLED_TX_TYPES.includes(candidate.txType)) throw new PaymentError('The invoice could not be found.', 404);
+    const invoice = await withPaymentLock(candidate.memberId, async tx => {
+      let current = await tx.financialTransaction.findUniqueOrThrow({ where: { id: candidate.id } });
+      if (current.txType === 'Processing_Fee') {
+        const processing = await processingFeeInvoice(tx, current.applicationId!, current.memberId);
+        if (processing.status === 'Paid') throw new PaymentError('This processing fee is already paid.');
+        if (processing.id !== current.id) throw new PaymentError('Select the current processing-fee invoice.');
+      }
+      if (current.renewalBaseAmount != null) current = await refreshRenewalInvoice(tx, current, new Date());
+      assertInvoiceQuote(current, req.body.expectedAmount, req.body.expectedCurrency);
+      if (current.txType === 'Annual_Renewal') await assertPaymentDocument(tx, req.body.cpdDocumentUrl, current.applicationId);
+      if (current.txType === 'First_Year_Fee') {
+        const app = current.applicationId ? await tx.application.findUnique({ where: { id: current.applicationId } }) : null;
+        if (!app || app.memberId !== current.memberId || app.status !== 'Approved') throw new PaymentError('This application is not ready for membership payment.');
+        if (!current.categoryActivationAssessmentId && ['Professional', 'Technologist'].includes(app.pendingUpgradeClass || '')) throw new PaymentError('Please use the APC + Stamp Fee invoice for this upgrade.');
+      }
+      if (['First_Year_Fee', 'Annual_Renewal'].includes(current.txType)) {
+        const bundled = await tx.financialTransaction.findFirst({ where: {
+          memberId: current.memberId, upgradeAssessmentId: { not: null }, membershipYears: { gt: 0 }, status: { in: ['Unpaid', 'Failed', 'Pending_Verification'] }
+        } });
+        if (bundled) throw new PaymentError('This membership year is included in the APC + Stamp Fee invoice.');
+      }
+      if (current.txType === 'Stamp_Fee' && !current.upgradeAssessmentId) throw new PaymentError('An assessment-linked APC invoice is required.', 400);
+      await tx.auditLog.create({ data: { memberId: current.memberId, actionByEmail: req.user!.email, actionType: 'STAFF_COLLECTION_REQUESTED', details: JSON.stringify({ invoiceId: current.id }) } });
+      return reserveGatewayCollection(tx, current, req.body.cpdDocumentUrl);
     });
-
-    if (data?.success === true) {
-      return res.status(200).json(data);
-    }
-
-    return res.status(httpStatus >= 400 ? httpStatus : 502).json(data);
-  } catch (err: any) {
-    if (err?.status === 400) return res.status(400).json({ error: err.message });
-    console.error('[Payment Gateway Request] Error:', err.message || err);
-    return res.status(500).json({ error: 'Payment gateway unreachable or returned an unexpected error.' });
-  }
+    return await sendReservedCollection(res, invoice, phone);
+  } catch (error: any) { return paymentInitiationError(res, error); }
 }
 
 /** UrubutoPay calls this endpoint before delivering authenticated callbacks. */
@@ -1488,7 +1163,8 @@ export async function receivePaymentCallback(req: Request, res: Response) {
     if (callbackType === 'PAYMENT') {
       // resolveProcessingFeePaymentByProviderId is idempotent: once a transaction is
       // final it returns it without re-running membership/application side effects.
-      await resolveProcessingFeePaymentByProviderId(transactionId, transactionStatus, paymentFailureReason({ data: payload }));
+      const matched = await resolveProcessingFeePaymentByProviderId(transactionId, transactionStatus, paymentFailureReason({ data: payload }));
+      if (!matched) return res.status(404).json({ status: 404, message: 'Payment reference not found. Retry this callback after reconciliation.' });
     }
   } catch (err: any) {
     console.error('[UrubutoPay Callback] Failed to reconcile transaction:', err.message);

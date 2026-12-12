@@ -1,4 +1,5 @@
-import { processingFeeSubmissionWhere } from '../services/processingFeeEligibility';
+import { PaymentError, withPaymentLock } from '../services/paymentCollection';
+import { isProcessingFeeWaived, processingFeeClearanceWhere, processingFeeSubmissionWhere, requiredProcessingFeeAmount } from '../services/processingFeeEligibility';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
@@ -18,6 +19,7 @@ export async function getApplication(req: AuthenticatedRequest, res: Response) {
             categoryName: true,
             categoryCode: true,
             processingFee: true,
+            currency: true,
             annualRenewalFee: true,
             requiredDocuments: true,
             optionalDocuments: true
@@ -119,7 +121,8 @@ export async function getApplication(req: AuthenticatedRequest, res: Response) {
       category_code: currentCategory?.categoryCode || app.category.categoryCode,
       applied_category_code: app.category.categoryCode,
       applied_category_name: app.category.categoryName,
-      processing_fee: currentCategory?.processingFee || app.category.processingFee,
+      processing_fee: requiredProcessingFeeAmount(app.category),
+      currency: app.category.currency || 'RWF',
       first_year_fee: currentCategory?.annualRenewalFee ?? app.category.annualRenewalFee,
       annual_renewal_fee: currentCategory?.annualRenewalFee ?? app.category.annualRenewalFee,
       reviewerNotes: app.status === 'Correction_Required' && app.statusHistory?.length > 0 ? app.statusHistory[0].reviewerNotes : null,
@@ -287,75 +290,84 @@ export async function createOrUpdateApplication(req: AuthenticatedRequest, res: 
     });
 
     if (existingApp) {
-      if (existingApp.status === 'Approved') {
-        if (
-          existingApp.practiceLocation !== practiceLocation ||
-          existingApp.entityType !== entityType ||
-          existingApp.categoryId !== categoryId
-        ) {
-          return res.status(400).json({ error: 'Compliance Lock Violation: You cannot alter registration categories or entity scopes post-approval.' });
+      const updatedApp = await withPaymentLock(req.user.id, async tx => {
+        const current = await tx.application.findUniqueOrThrow({ where: { id: existingApp.id } });
+        const changingCategory = current.categoryId !== categoryId || current.practiceLocation !== practiceLocation || current.entityType !== entityType;
+        if (changingCategory) {
+          const unresolved = await tx.financialTransaction.findFirst({ where: { applicationId: current.id, status: 'Pending_Verification' } });
+          if (unresolved) throw new PaymentError('A payment is awaiting confirmation or verification. Resolve it before changing registration categories.');
         }
-      }
-
-      const transactions: any[] = [
-        prisma.application.update({
-          where: { id: existingApp.id },
-          data: {
-            practiceLocation: practiceLocation as PracticeLocation,
-            entityType: entityType as EntityType,
-            categoryId,
-            firmName,
-            firmAddress,
-            firmContactRegistrationNumber,
-            firmContactResidence,
-            firmMainBusinessActivity,
-            firmCountryOfIncorporation,
-            firmPrincipalPlaceOfBusiness,
-            agreedToMentorshipIntent: agreedToMentorshipIntent ?? existingApp.agreedToMentorshipIntent,
-            hasNoEmployment: hasNoEmployment ?? existingApp.hasNoEmployment,
-            agreedToDeclarations: agreedToDeclarations ?? existingApp.agreedToDeclarations,
-            competenceSummary: competenceSummary ?? existingApp.competenceSummary,
-            currentStep: currentStep !== undefined ? currentStep : existingApp.currentStep,
-            updatedAt: new Date()
+        if (current.status === 'Approved') {
+          if (
+            current.practiceLocation !== practiceLocation ||
+            current.entityType !== entityType ||
+            current.categoryId !== categoryId
+          ) {
+            throw new PaymentError('You cannot alter registration categories or entity scopes after approval.', 400);
           }
-        })
-      ];
+        }
 
-      if (existingApp.status === 'Approved') {
-        transactions.push(
-          prisma.auditLog.create({
+        const transactions: any[] = [
+          tx.application.update({
+            where: { id: current.id },
             data: {
-              memberId: req.user.id,
-              actionByEmail: req.user.email,
-              actionType: 'PHASE_B_EDIT',
-              details: 'Approved member updated dynamic employer profile records.'
+              practiceLocation: practiceLocation as PracticeLocation,
+              entityType: entityType as EntityType,
+              categoryId,
+              firmName,
+              firmAddress,
+              firmContactRegistrationNumber,
+              firmContactResidence,
+              firmMainBusinessActivity,
+              firmCountryOfIncorporation,
+              firmPrincipalPlaceOfBusiness,
+              agreedToMentorshipIntent: agreedToMentorshipIntent ?? current.agreedToMentorshipIntent,
+              hasNoEmployment: hasNoEmployment ?? current.hasNoEmployment,
+              agreedToDeclarations: agreedToDeclarations ?? current.agreedToDeclarations,
+              competenceSummary: competenceSummary ?? current.competenceSummary,
+              currentStep: currentStep !== undefined ? currentStep : current.currentStep,
+              updatedAt: new Date()
             }
           })
-        );
-      }
+        ];
 
-      if (studentAssociation && studentAssociation.associationName) {
-        transactions.push(
-          prisma.studentAssociationRecord.upsert({
-            where: { applicationId: existingApp.id },
-            update: {
-              associationName: studentAssociation.associationName,
-              membershipNumber: studentAssociation.membershipNumber,
-              registrationDate: new Date(studentAssociation.registrationDate),
-              activeYears: parseInt(String(studentAssociation.activeYears), 10) || 0
-            },
-            create: {
-              applicationId: existingApp.id,
-              associationName: studentAssociation.associationName,
-              membershipNumber: studentAssociation.membershipNumber,
-              registrationDate: new Date(studentAssociation.registrationDate),
-              activeYears: parseInt(String(studentAssociation.activeYears), 10) || 0
-            }
-          })
-        );
-      }
+        if (current.status === 'Approved') {
+          transactions.push(
+            tx.auditLog.create({
+              data: {
+                memberId: req.user!.id,
+                actionByEmail: req.user!.email,
+                actionType: 'PHASE_B_EDIT',
+                details: 'Approved member updated dynamic employer profile records.'
+              }
+            })
+          );
+        }
 
-      const [updatedApp] = await prisma.$transaction(transactions);
+        if (studentAssociation && studentAssociation.associationName) {
+          transactions.push(
+            tx.studentAssociationRecord.upsert({
+              where: { applicationId: current.id },
+              update: {
+                associationName: studentAssociation.associationName,
+                membershipNumber: studentAssociation.membershipNumber,
+                registrationDate: new Date(studentAssociation.registrationDate),
+                activeYears: parseInt(String(studentAssociation.activeYears), 10) || 0
+              },
+              create: {
+                applicationId: current.id,
+                associationName: studentAssociation.associationName,
+                membershipNumber: studentAssociation.membershipNumber,
+                registrationDate: new Date(studentAssociation.registrationDate),
+                activeYears: parseInt(String(studentAssociation.activeYears), 10) || 0
+              }
+            })
+          );
+        }
+
+        const [saved] = await Promise.all(transactions);
+        return saved;
+      });
 
       return res.status(200).json({ 
         message: 'Application draft successfully auto-saved.', 
@@ -435,6 +447,7 @@ export async function createOrUpdateApplication(req: AuthenticatedRequest, res: 
       application: newApp 
     });
   } catch (error: any) {
+    if (error instanceof PaymentError) return res.status(error.status).json({ error: error.message });
     console.error('[Upsert Application] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error auto-saving application draft.' });
   }
@@ -548,17 +561,13 @@ export async function submitApplication(req: AuthenticatedRequest, res: Response
       return res.status(400).json({ error: 'Invalid submission request. Application is not in Draft or Correction state.' });
     }
 
-    const isRoute3Or4 = existingApp.category &&
-      (existingApp.category.categoryName.toLowerCase().includes('route 3') ||
-       existingApp.category.categoryName.toLowerCase().includes('route 4') ||
-       existingApp.category.categoryCode === 'QST' ||
-       existingApp.category.categoryCode === 'PQS');
+    const isRoute3Or4 = isProcessingFeeWaived(existingApp.category);
 
     // Processing-Fee Payment Gate — categories that owe a processing fee must pay it
     // (via the member-initiated Mobile Money flow, see paymentController.initiateProcessingFeePayment)
     // before submission is allowed to proceed. The Route 3/4 waiver below is the one exception.
-    const processingFeeAmount = Number(existingApp.category?.processingFee || 0);
-    if (!isRoute3Or4 && processingFeeAmount > 0) {
+    const processingFeeAmount = requiredProcessingFeeAmount(existingApp.category);
+    if (processingFeeAmount > 0) {
       // Must match the CURRENT category's fee — if the member switched categories (e.g. a
       // Firm changing size tier) after paying for a cheaper one, that older payment doesn't
       // cover this category and shouldn't waive the gate.
@@ -566,7 +575,7 @@ export async function submitApplication(req: AuthenticatedRequest, res: Response
       // Only uploaded manual receipts may await staff verification at submission.
       // An initiated gateway payment remains unpaid until the provider confirms it.
       const clearedFee = await prisma.financialTransaction.findFirst({
-        where: processingFeeSubmissionWhere(applicationId, processingFeeAmount)
+        where: processingFeeSubmissionWhere(applicationId, processingFeeAmount, existingApp.category.currency || 'RWF')
       });
       if (!clearedFee) {
         return res.status(402).json({
@@ -599,16 +608,14 @@ export async function submitApplication(req: AuthenticatedRequest, res: Response
     const result = await finalizeApplicationSubmission(applicationId);
     return res.status(200).json(result);
   } catch (error: any) {
+    if (error.status === 409) return res.status(409).json({ error: error.message });
     console.error('[Submit Application] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error locking application.' });
   }
 }
 
-// Shared finalize step: transitions a Draft/Correction_Required application into the
-// review queue (mentor auto-assignment, status transition, audit trail, notification email).
-// Called directly by submitApplication (free/waived categories) and, for paid categories,
-// by the payment layer once the Processing_Fee transaction actually clears — whether that
-// happens via the payment callback or the status-poll fallback (see paymentController.ts).
+// Shared by applicant submission and gateway confirmation. Submission goes to the Secretariat
+// when the reviewers have yet to receive the application or the current fee still needs clearance.
 // Idempotent: a second call after the application has already left Draft/Correction_Required
 // is a safe no-op, since payment confirmation can race the member's own poll.
 export async function finalizeApplicationSubmission(applicationId: string) {
@@ -705,20 +712,32 @@ export async function finalizeApplicationSubmission(applicationId: string) {
     }
 
     const wasReturnedForCorrection = existingApp.status === 'Correction_Required';
-    const submissionStatus = wasReturnedForCorrection ? 'Under_Review' : 'Pending';
     const submissionTime = new Date();
 
-    const updatedApp = await prisma.$transaction(async (tx) => {
-      const updated = await tx.application.update({
-        where: { id: applicationId },
-        data: {
-          // Fresh applications go to the front-desk queue. Corrected
-          // applications return directly to the reviewer committee.
-          status: submissionStatus,
-          submittedAt: submissionTime,
-          updatedAt: submissionTime
+    const submission = await prisma.$transaction(async (tx) => {
+      const where = { id: applicationId, status: existingApp.status, categoryId: existingApp.categoryId };
+      const timestamps = { submittedAt: submissionTime, updatedAt: submissionTime };
+      let submissionStatus: 'Pending' | 'Under_Review' = 'Pending';
+
+      if (wasReturnedForCorrection) {
+        const correction = await tx.applicationStatusHistory.findFirst({
+          where: { applicationId, newStatus: 'Correction_Required' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { oldStatus: true }
+        });
+        if (correction?.oldStatus === 'Under_Review') {
+          const returned = await tx.application.updateMany({
+            where: { ...where, ...processingFeeClearanceWhere(existingApp.category) },
+            data: { ...timestamps, status: 'Under_Review' }
+          });
+          if (returned.count) submissionStatus = 'Under_Review';
         }
-      });
+      }
+
+      if (submissionStatus === 'Pending') {
+        const submitted = await tx.application.updateMany({ where, data: { ...timestamps, status: 'Pending' } });
+        if (!submitted.count) return null;
+      }
 
       if (wasReturnedForCorrection) {
         // A correction starts a new review round; previous reviewer notes
@@ -740,23 +759,32 @@ export async function finalizeApplicationSubmission(applicationId: string) {
         data: {
           memberId: applicantUserId,
           actionByEmail: applicantUserEmail,
-          actionType: wasReturnedForCorrection
+          actionType: submissionStatus === 'Under_Review'
             ? 'APPLICATION_RESUBMITTED_TO_REVIEWERS'
             : 'APPLICATION_SUBMITTED',
-          details: wasReturnedForCorrection
+          details: submissionStatus === 'Under_Review'
             ? `Corrected application resubmitted directly to the reviewer committee for category: ${existingApp.category?.categoryName || 'Unknown'}.`
-            : `Application submitted for category: ${existingApp.category?.categoryName || 'Unknown'}.`
+            : `Application submitted to the Secretariat for category: ${existingApp.category?.categoryName || 'Unknown'}.`
         }
       });
 
-      return updated;
+      return { application: await tx.application.findUniqueOrThrow({ where: { id: applicationId } }), submissionStatus };
     });
 
-    const notificationTemplate = wasReturnedForCorrection
+    if (!submission) {
+      const current = await prisma.application.findUnique({ where: { id: applicationId } });
+      if (current?.status && !['Draft', 'Correction_Required'].includes(current.status)) {
+        return { message: 'Application already submitted.', application: current, alreadyFinalized: true };
+      }
+      throw Object.assign(new Error('The application changed. Refresh to see its current status.'), { status: 409 });
+    }
+
+    const returnedToReviewers = submission.submissionStatus === 'Under_Review';
+    const notificationTemplate = returnedToReviewers
       ? 'applicationResubmitted'
       : 'applicationSubmitted';
-      try {
-        await sendMail(applicantUserEmail, notificationTemplate, {
+    try {
+      await sendMail(applicantUserEmail, notificationTemplate, {
         name: existingApp.member?.fullName || applicantUserEmail,
       });
     } catch (mailErr: any) {
@@ -764,10 +792,10 @@ export async function finalizeApplicationSubmission(applicationId: string) {
     }
 
     return {
-      message: wasReturnedForCorrection
+      message: returnedToReviewers
         ? 'Corrected application resubmitted directly to the reviewer committee.'
-        : 'Application locked and successfully submitted to review queue.',
-      application: updatedApp,
+        : 'Application submitted to the Secretariat for review.',
+      application: submission.application,
       alreadyFinalized: false
     };
   } catch (error: any) {

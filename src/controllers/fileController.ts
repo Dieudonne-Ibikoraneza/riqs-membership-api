@@ -4,6 +4,7 @@ import { prisma } from '../config/db';
 import { objectStorage, DEFAULT_BUCKET } from '../config/storage';
 import { v4 as uuidv4 } from 'uuid';
 import { isTeacherOwnerOfApplication } from '../utils/teacherAccess';
+import { assertNoUnresolvedCollection, PaymentError, processingFeeInvoice, withPaymentLock } from '../services/paymentCollection';
 
 // 1. Secure Binary Upload - Writes the raw buffer to the selected private storage provider.
 export async function uploadFile(req: AuthenticatedRequest, res: Response) {
@@ -12,12 +13,14 @@ export async function uploadFile(req: AuthenticatedRequest, res: Response) {
   }
 
   const { applicationId, documentType } = req.body;
+  const paymentUpload = typeof documentType === 'string'
+    && (documentType === 'payment' || documentType === 'CPD_Annual_Report' || /_receipt$/i.test(documentType));
   if (!applicationId || !documentType) {
     return res.status(400).json({ error: 'Missing required parameters: applicationId and documentType.' });
   }
 
   const file = req.file;
-  const uniqueName = `${documentType}_${Date.now()}_${file.originalname.replace(/\s+/g, '_')}`;
+  const uniqueName = `${documentType}_${uuidv4()}_${file.originalname.replace(/\s+/g, '_')}`;
   const filePath = `applications/${applicationId}/${uniqueName}`;
 
   try {
@@ -60,7 +63,7 @@ export async function uploadFile(req: AuthenticatedRequest, res: Response) {
       where: { applicationId, documentType },
       select: { isLocked: true }
     });
-    if (existingDoc?.isLocked) {
+    if (existingDoc?.isLocked && !paymentUpload) {
       return res.status(403).json({ error: 'This document is locked and cannot be replaced. Contact the administrator if a correction is needed.' });
     }
 
@@ -70,7 +73,7 @@ export async function uploadFile(req: AuthenticatedRequest, res: Response) {
       .upload(filePath, file.buffer, {
         contentType: file.mimetype,
         cacheControl: '3600',
-        upsert: true
+        upsert: false
       });
 
     if (storageError) {
@@ -79,44 +82,9 @@ export async function uploadFile(req: AuthenticatedRequest, res: Response) {
     }
 
     // C. Retrieve version count for historical tracking of corrections
-    const count = await prisma.documentVersion.count({
-      where: { applicationId, documentType }
-    });
-    const nextVersion = count + 1;
+    let nextVersion = 0;
 
     const documentId = uuidv4();
-
-    // D. Write to database using an atomic transaction
-    const transactionOperations: any[] = [
-      prisma.uploadedDocument.deleteMany({
-        where: { applicationId, documentType }
-      }),
-      prisma.uploadedDocument.create({
-        data: {
-          id: documentId,
-          applicationId,
-          documentType,
-          fileName: file.originalname,
-          fileUrl: filePath,
-          fileSizeBytes: file.size,
-          // Approved applications never go through reviewer verification again, so a
-          // document uploaded at this point (e.g. an imported member backfilling one
-          // missing from the roster import) is final the moment it lands.
-          isLocked: app.status === 'Approved'
-        }
-      }),
-      prisma.documentVersion.create({
-        data: {
-          applicationId,
-          documentType,
-          fileName: file.originalname,
-          fileUrl: filePath,
-          fileSizeBytes: file.size,
-          versionNumber: nextVersion,
-          uploadedByEmail: req.user.email
-        }
-      })
-    ];
 
     // D. Determine if this document is a payment proof. Two ways in:
     //    1. The uploaded `documentType` IS a DocumentType code directly (e.g. the generic
@@ -154,50 +122,44 @@ export async function uploadFile(req: AuthenticatedRequest, res: Response) {
       }
     }
 
-    // Skip entirely if the Processing Fee is already Paid (e.g. through the in-app
-    // Mobile Money gateway flow) — uploading a payment-proof document at that point
-    // would otherwise create a redundant, confusing Pending_Verification duplicate.
-    const alreadyPaidProcessingFee = isPayment
-      ? await prisma.financialTransaction.findFirst({ where: { applicationId, txType: 'Processing_Fee', status: 'Paid' } })
-      : null;
+    // Save the document and its payment assignment under the same member lock.
+    const docRes = await withPaymentLock(app.memberId, async tx => {
+      nextVersion = await tx.documentVersion.count({ where: { applicationId, documentType } }) + 1;
+      const proofs = await tx.financialTransaction.findMany({
+        where: { applicationId }, select: { receiptUrl: true, cpdDocumentUrl: true }
+      });
+      const preservedIds = proofs.flatMap(proof => [proof.receiptUrl, proof.cpdDocumentUrl]).filter((id): id is string => Boolean(id));
+      await tx.uploadedDocument.deleteMany({ where: { applicationId, documentType, id: { notIn: preservedIds } } });
+      const document = await tx.uploadedDocument.create({
+        data: { id: documentId, applicationId, documentType, fileName: file.originalname, fileUrl: filePath, fileSizeBytes: file.size, isLocked: app.status === 'Approved' && !isPayment && !paymentUpload }
+      });
+      await tx.documentVersion.create({
+        data: { applicationId, documentType, fileName: file.originalname, fileUrl: filePath, fileSizeBytes: file.size, versionNumber: nextVersion, uploadedByEmail: req.user!.email }
+      });
+      if (isPayment && req.body.skipTransaction !== 'true' && Number(appWithCat?.category.processingFee) > 0) {
+        const invoice = await processingFeeInvoice(tx, applicationId, app.memberId);
+        if (invoice.status !== 'Paid') {
+          await assertNoUnresolvedCollection(tx, invoice);
+          await tx.financialTransaction.update({ where: { id: invoice.id }, data: {
+            status: 'Pending_Verification', paymentMethod: 'Manual_Payment', receiptUrl: documentId,
+            providerTransactionId: null, clearedAt: null, rejectionReason: null, verifiedByEmail: null
+          } });
+          await tx.auditLog.create({ data: {
+            memberId: app.memberId, actionByEmail: req.user!.email, actionType: 'PAYMENT_PROOF_SUBMITTED',
+            details: JSON.stringify({ transactionId: invoice.id, receiptUrl: documentId, receiptFilePath: filePath })
+          } });
+        }
+      }
+      return document;
+    });
 
-    if (isPayment && !alreadyPaidProcessingFee && appWithCat?.category && req.body.skipTransaction !== 'true' && appWithCat.category.processingFee && Number(appWithCat.category.processingFee) > 0) {
-      const reference = req.body.transactionReference || `PAY-${applicationId.slice(0, 8)}-${Date.now()}`;
-
-        transactionOperations.push(
-          prisma.financialTransaction.deleteMany({
-            where: { applicationId, txType: 'Processing_Fee', status: 'Pending_Verification' }
-          })
-        );
-
-        transactionOperations.push(
-          prisma.financialTransaction.create({
-            data: {
-              memberId: appWithCat.memberId,
-              applicationId: applicationId,
-              amount: appWithCat.category.processingFee,
-              currency: (appWithCat.category.currency || 'RWF') as string,
-              txType: 'Processing_Fee',
-              // Never through our gateway — that path creates its own row directly in
-              // paymentController.ts. Deliberately doesn't try to guess which rail (MoMo code,
-              // bank transfer, cash) the member actually used.
-              paymentMethod: 'Manual_Payment',
-              transactionReference: reference,
-              status: 'Pending_Verification',
-              receiptUrl: documentId
-            }
-          })
-        );
-    }
-
-    const [_, docRes] = await prisma.$transaction(transactionOperations);
-      
     return res.status(200).json({
       message: 'Document successfully processed and locked in private storage.',
       document: docRes,
       version: nextVersion
     });
   } catch (error: any) {
+    if (error instanceof PaymentError) return res.status(error.status).json({ error: error.message, transactionId: error.transactionId });
     console.error('[File Controller Upload] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error cataloging document upload.' });
   }
@@ -363,27 +325,35 @@ export async function deleteFileByType(req: AuthenticatedRequest, res: Response)
       return res.status(403).json({ error: 'Access Denied.' });
     }
 
-    const doc = await prisma.uploadedDocument.findFirst({
-      where: { applicationId, documentType }
-    });
-
-    if (doc?.isLocked) {
-      return res.status(403).json({ error: 'This document is locked and cannot be removed. Contact the administrator if a correction is needed.' });
-    }
-
-    if (doc) {
-      const { error } = await objectStorage.storage.from(DEFAULT_BUCKET).remove([doc.fileUrl]);
-      if (error) {
-        console.error('[Storage Delete Error]:', error.message);
-        return res.status(500).json({ error: 'Unable to remove the document from private storage. Please try again.' });
-      }
-      await prisma.uploadedDocument.delete({
-        where: { id: doc.id }
+    await withPaymentLock(app.memberId, async tx => {
+      const doc = await tx.uploadedDocument.findFirst({
+        where: { applicationId, documentType }
       });
-    }
+
+      if (doc?.isLocked) {
+        throw new PaymentError('This document is locked and cannot be removed. Contact the administrator if a correction is needed.', 403);
+      }
+
+      if (doc) {
+        const payment = await tx.financialTransaction.findFirst({ where: {
+          OR: [{ receiptUrl: doc.id }, { cpdDocumentUrl: doc.id }]
+        } });
+        if (payment) throw new PaymentError('This document is part of a payment record and must be retained. Upload a replacement proof through the payment flow.');
+        const { error } = await objectStorage.storage.from(DEFAULT_BUCKET).remove([doc.fileUrl]);
+        if (error) {
+          console.error('[Storage Delete Error]:', error.message);
+          throw new PaymentError('Unable to remove the document from private storage. Please try again.', 500);
+        }
+        await tx.uploadedDocument.delete({
+          where: { id: doc.id }
+        });
+      }
+
+    });
 
     return res.status(200).json({ message: 'Document removed successfully.' });
   } catch (error: any) {
+    if (error instanceof PaymentError) return res.status(error.status).json({ error: error.message });
     console.error('[File Controller Delete] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error deleting document.' });
   }
