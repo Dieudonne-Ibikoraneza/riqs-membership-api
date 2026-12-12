@@ -7,7 +7,9 @@ let storageCalls = [];
 let writes = [];
 let appStatus = 'Approved';
 let locked = false;
+let linkedProofs = [];
 const prisma = {
+  $queryRaw: async () => [],
   application: { findUnique: async () => ({ memberId: 'member-1', status: appStatus, category: { processingFee: 10000 }, member: {} }) },
   uploadedDocument: {
     findFirst: async () => ({ id: 'doc-1', isLocked: locked, fileUrl: 'applications/app-1/old.pdf' }),
@@ -22,10 +24,11 @@ const prisma = {
   documentType: { findUnique: async () => ({ isPaymentProof: true }) },
   financialTransaction: {
     findFirst: async () => null,
+    findMany: async () => linkedProofs,
     deleteMany: () => { throw new Error('Receipt upload must not create a processing-fee transaction'); },
     create: () => { throw new Error('Receipt upload must not create a processing-fee transaction'); },
   },
-  $transaction: async operations => Promise.all(operations),
+  $transaction: async operations => typeof operations === 'function' ? operations(prisma) : Promise.all(operations),
 };
 const storage = {
   storage: { from(bucket) {
@@ -52,9 +55,9 @@ function request() {
     file: { originalname: "J'aime.png", mimetype: 'image/png', size: 3, buffer: Buffer.from([137, 80, 78]) },
   };
 }
-function reset() { storageError = null; storageCalls = []; writes = []; appStatus = 'Approved'; locked = false; }
+function reset() { storageError = null; storageCalls = []; writes = []; appStatus = 'Approved'; locked = false; linkedProofs = []; }
 
-test('Manual payment receipt uses private storage and catalogs its version without duplicating payment', async () => {
+test('Manual payment receipt uses private storage and remains replaceable pending verification', async () => {
   reset();
   const res = response();
   const req = request();
@@ -63,12 +66,30 @@ test('Manual payment receipt uses private storage and catalogs its version witho
   assert.equal(res.body.version, 2);
   assert.equal(storageCalls.length, 1);
   assert.deepEqual(storageCalls[0].bytes, req.file.buffer);
-  assert.match(storageCalls[0].key, /^applications\/app-1\/First_Year_Fee_Receipt_\d+_J'aime.png$/);
+  assert.match(storageCalls[0].key, /^applications\/app-1\/First_Year_Fee_Receipt_[0-9a-f-]{36}_J'aime.png$/);
   assert.equal(storageCalls[0].options.contentType, 'image/png');
   const document = writes.find(([type]) => type === 'document')[1].data;
   assert.equal(document.fileUrl, storageCalls[0].key);
-  assert.equal(document.isLocked, true);
+  assert.equal(document.isLocked, false);
   assert.equal(writes.find(([type]) => type === 'version')[1].data.fileUrl, document.fileUrl);
+});
+
+test('a locked legacy CPD report can be replaced without deleting the report linked to an earlier payment', async () => {
+  reset();
+  locked = true;
+  linkedProofs = [{ receiptUrl: null, cpdDocumentUrl: 'doc-1' }];
+  const req = request();
+  req.body.documentType = 'CPD_Annual_Report';
+  const res = response();
+  await uploadFile(req, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(storageCalls.length, 1);
+  const created = writes.find(([type]) => type === 'document')[1].data;
+  assert.equal(created.documentType, 'CPD_Annual_Report');
+  assert.equal(created.isLocked, false);
+  assert.notEqual(created.id, 'doc-1');
+  assert.deepEqual(writes.find(([type]) => type === 'deleteMany')[1].where.id.notIn, ['doc-1']);
+  assert.equal(writes.find(([type]) => type === 'version')[1].data.versionNumber, 2);
 });
 
 test('Provider failures return a useful receipt error and never catalog a failed upload', async () => {
@@ -86,7 +107,7 @@ test('Ownership and document locks still prevent uploads before storage is calle
     reset();
     const req = request();
     if (scenario === 'other-member') req.user.id = 'someone-else';
-    else locked = true;
+    else { locked = true; req.body.documentType = 'degree'; }
     const res = response();
     await uploadFile(req, res);
     assert.equal(res.statusCode, 403);

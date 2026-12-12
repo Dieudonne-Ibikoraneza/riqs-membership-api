@@ -36,6 +36,12 @@ After changing environment variables, restart the API. Verify the configured pro
 
 ## Payment queue order
 
+Apply `20261210190000_gateway_payment_attempts` before starting this API version, and deploy the frontend with it. First-year and APC collections require the displayed `transactionId`, `expectedAmount`, and `expectedCurrency`. Processing-fee collections require the application's displayed amount and currency. Renewal collections require the displayed amount and currency plus the CPD document. Provider attempts are recorded before collection and retained across retries. An uncertain provider response stays pending until a callback or status check resolves it. Finance flags confirmed duplicate collections or amount mismatches for reconciliation and blocks further collection for that invoice. Its default verification queue also includes flagged paid invoices.
+
+The existing twice-daily maintenance also checks pending gateway attempts, including payments whose browser session was closed. Each pass checks up to 100 attempts in least-recently-checked order. Historical duplicate paid processing fees are flagged by the migration for receipt reconciliation.
+
+Run `PAYMENT_COLLECTION_TEST_DATABASE_URL=... node --test tests/paymentCollection.integration.test.js` against a disposable database with the current schema to check reservations, callbacks, and invoice assignment. These tests create synthetic members, applications and payments in that database.
+
 The finance queue sorts by `activityAt` descending, then transaction ID descending for stable pagination. The database trigger advances activity when a payment is submitted/retried, its status changes, funds clear, or supporting proof changes while awaiting verification. Renewal fee recalculations, invoice PDFs, and official receipts generated after verification do not move transactions. `createdAt` remains the original invoice date. The frontend shows the activity date and time, refreshes when returning to the window, and provides a Refresh button.
 
 Apply `20261101210000_payment_queue_activity` before deploying this API version. It recovers existing activity from invoice creation, payment clearance, and attached document dates without changing payment amounts, statuses, or invoice dates. Run the database regression against a test PostgreSQL instance with `PAYMENT_QUEUE_TEST_DATABASE_URL=... node --test tests/paymentQueueActivity.integration.test.js`. It uses a separate schema inside a rolled-back transaction; the standard test run skips it when that variable is absent.

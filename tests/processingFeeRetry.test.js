@@ -24,22 +24,26 @@ let gatewayCalls = 0;
 let updatedId = null;
 let created = false;
 const prisma = {
+  $transaction: async operation => operation(prisma),
+  member: { findUnique: async () => ({ id: 'member-1', fullName: 'Fixture', email: 'test@example.com' }) },
   application: {
     findFirst: async () => ({
       id: 'app-1', memberId: 'member-1', status: applicationStatus,
-      category: { processingFee: 10000, currency: 'RWF' },
+      category: { categoryName: 'Graduate', categoryCode: 'GrQS', processingFee: 10000, currency: 'RWF' },
       member: { id: 'member-1', membershipId: 'RIQS-1', fullName: 'Test Member', email: 'test@example.com' }
     })
   },
   financialTransaction: {
+    findUniqueOrThrow: async ({ where }) => transactions.find(tx => tx.id === where.id),
     findFirst: async ({ where }) => transactions.find(tx =>
       tx.applicationId === where.applicationId && tx.txType === where.txType &&
       tx.status === where.status && (where.amount === undefined || tx.amount === where.amount)
     ) || null,
-    update: async ({ where, data }) => { updatedId = where.id; return { id: where.id, ...data }; },
+    update: async ({ where, data }) => { updatedId = where.id; return Object.assign(transactions.find(tx => tx.id === where.id), data); },
     create: async ({ data }) => { created = true; return { id: 'new-transaction', ...data }; }
   }
 };
+const resetAttempts = require('./support/paymentPrisma').paymentPrisma(prisma);
 require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: { prisma } };
 require.cache[gatewayPath] = {
   id: gatewayPath, filename: gatewayPath, loaded: true,
@@ -51,12 +55,13 @@ require.cache[gatewayPath] = {
 const { initiateProcessingFeePayment } = require('../src/controllers/paymentController.ts');
 
 async function initiate(status, rows) {
+  resetAttempts();
   applicationStatus = status;
   transactions = rows;
   gatewayCalls = 0;
   updatedId = null;
   created = false;
-  const req = { user: { id: 'member-1' }, body: { applicationId: 'app-1', mobilephone: '250788000000' } };
+  const req = { user: { id: 'member-1' }, body: { applicationId: 'app-1', mobilephone: '250788000000', expectedAmount: 10000, expectedCurrency: 'RWF' } };
   const res = {
     status(code) { this.statusCode = code; return this; },
     json(body) { this.body = body; return this; }
@@ -66,7 +71,7 @@ async function initiate(status, rows) {
 }
 
 const row = (status, id = 'fee-1', extra = {}) => ({
-  id, applicationId: 'app-1', txType: 'Processing_Fee', status, amount: 10000, ...extra
+  id, memberId: 'member-1', currency: 'RWF', applicationId: 'app-1', txType: 'Processing_Fee', status, amount: 10000, ...extra
 });
 
 test('a Pending_Approval application retries its failed fee in the same transaction row', async () => {
@@ -100,6 +105,6 @@ test('an already paid fee does not trigger another charge', async () => {
 
 test('an approved application remains ineligible even with a failed fee', async () => {
   const res = await initiate('Approved', [row('Failed')]);
-  assert.equal(res.statusCode, 404);
+  assert.equal(res.statusCode, 409);
   assert.equal(gatewayCalls, 0);
 });

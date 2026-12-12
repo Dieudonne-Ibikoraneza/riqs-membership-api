@@ -15,10 +15,11 @@ const member = { membershipExpiresAt: new Date('2090-12-31T23:59:59Z'), countryO
 const application = { id: 'app-1', memberId: member.id, status: 'Draft', member, category: { processingFee: 10000, categoryName: 'Professional', currency: 'RWF' } };
 const prisma = {
   $transaction: async operation => operation(prisma),
-  member: { findUnique: async () => member },
+  member: { findUnique: async () => member, update: async ({data}) => Object.assign(member, data) },
   application: { findFirst: async () => application, findUnique: async () => application },
   financialTransaction: {
     findFirst: async ({ where }) => {
+      if (where.id?.not === tx?.id) return null;
       if (where.categoryActivationAssessmentId?.not === null && !tx?.categoryActivationAssessmentId) return null;
       if (where.upgradeAssessmentId?.not === null && !tx?.upgradeAssessmentId) return null;
       if (where.renewalYear != null && where.renewalYear !== tx?.renewalYear) return null;
@@ -29,9 +30,12 @@ const prisma = {
     findUniqueOrThrow: async () => tx,
     update: async ({ data }) => { tx = { ...tx, ...data }; return tx; },
     updateMany: async ({ where, data }) => { if (!tx || (where.status?.in && !where.status.in.includes(tx.status))) return { count: 0 }; tx = { ...tx, ...data }; return { count: 1 }; },
-    create: async ({ data }) => { tx = { id: 'fee-1', clearedAt: null, ...data }; return tx; }
+    create: async ({ data }) => { const row = { id: 'fee-1', clearedAt: null, ...data }; if (!tx || tx.txType === data.txType) tx = row; return row; }
   }
 };
+const mailerPath = require.resolve('../src/config/mailer.ts');
+require.cache[mailerPath] = { id: mailerPath, filename: mailerPath, loaded: true, exports: { sendMail: async () => {} } };
+const resetAttempts = require('./support/paymentPrisma').paymentPrisma(prisma);
 require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: { prisma } };
 require.cache[gatewayPath] = {
   id: gatewayPath, filename: gatewayPath, loaded: true,
@@ -52,11 +56,13 @@ const flows = [
 ];
 
 async function initiate(type, handler, status) {
+  resetAttempts();
+  application.status = type === 'Processing_Fee' ? 'Draft' : 'Approved';
   tx = { id: 'fee-1', memberId: member.id, applicationId: application.id, txType: type, renewalYear: null, renewalDueAt: null, renewalBaseAmount: null, lateFeeMonths: 0, lateFeeAmount: 0, amount: 10000, currency: 'RWF', status: 'Unpaid', clearedAt: null };
   gatewayResult = { success: true, status, message: 'Thank you for initiating a new Payment.', ...(paymentOutcome(status) === 'failure' ? { statusdesc: 'Payment was not completed.' } : {}) };
   finalized = receipts = 0;
   const res = { status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
-  await handler({ user: { id: member.id }, body: { applicationId: application.id, mobilephone: '250795601005', cpdDocumentUrl: 'cpd-document' } }, res);
+  await handler({ user: { id: member.id }, body: { transactionId: type === 'First_Year_Fee' ? tx.id : undefined, expectedAmount: 10000, expectedCurrency: 'RWF', applicationId: application.id, mobilephone: '250795601005', cpdDocumentUrl: 'cpd-document' } }, res);
   return res;
 }
 

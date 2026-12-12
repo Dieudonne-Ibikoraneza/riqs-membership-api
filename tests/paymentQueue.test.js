@@ -41,7 +41,7 @@ test('queue applies server pagination and the same filters to records and total'
   assert.deepEqual(terms[1].OR[1], { member: { email: { contains: 'example.com', mode: 'insensitive' } } });
   assert.equal(terms[0].OR.length, 5);
   assert.deepEqual(res.body.pagination, { total: 31, page: 2, limit: 15, totalPages: 3 });
-  assert.deepEqual(listQuery.where.NOT, { providerTransactionId: { not: null }, status: 'Pending_Verification', clearedAt: null });
+  assert.deepEqual(listQuery.where.NOT, { providerTransactionId: { not: null }, status: 'Pending_Verification', clearedAt: null, requiresPaymentReview: false });
 });
 
 test('queue preserves report-sized requests and defaults', async () => {
@@ -50,7 +50,7 @@ test('queue preserves report-sized requests and defaults', async () => {
   assert.equal(listQuery.where.status, undefined);
   assert.deepEqual(listQuery.where.AND, [{}]);
   await queue({ method: 'Online' });
-  assert.equal(listQuery.where.status, 'Pending_Verification');
+  assert.deepEqual(listQuery.where.OR, [{ status: 'Pending_Verification' }, { requiresPaymentReview: true }]);
   assert.deepEqual(listQuery.where.AND, [{ paymentMethod: 'Mobile_Money' }]);
 });
 

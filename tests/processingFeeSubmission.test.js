@@ -30,7 +30,7 @@ const dbPath = require.resolve('../src/config/db.ts');
 require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: { prisma } };
 const { submitApplication } = require('../src/controllers/applicantController.ts');
 const { submitStudentApplication } = require('../src/controllers/teacherController.ts');
-const fee = extra => ({ applicationId: 'app-1', txType: 'Processing_Fee', amount: 10000, ...extra });
+const fee = extra => ({ applicationId: 'app-1', txType: 'Processing_Fee', amount: 10000, currency: 'RWF', ...extra });
 
 for (const [name, handler, teacher] of [['applicant', submitApplication, false], ['teacher', submitStudentApplication, true]]) {
   test(`${name}: an unapproved gateway fee cannot submit, even after waiting five minutes`, async () => {

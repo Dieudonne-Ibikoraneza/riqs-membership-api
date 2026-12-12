@@ -7,6 +7,7 @@ let members, invoices, notices, audits, mails, failMail, schedules;
 const at = value => new Date(value);
 const oct = at('2026-09-30T22:00:00Z');
 function reset(fee = 50000) {
+  resetAttempts();
   members = [{ id: 'member-1', email: 'member@example.com', fullName: 'Test Member', countryOfOrigin: 'Rwanda', membershipId: 'RIQS-2026-GrQS-0001', membershipExpiresAt: at('2026-12-31T23:59:59Z'), renewalDeactivatedAt: null, isLocked: false, lockedUntil: null }];
   invoices = []; notices = []; audits = []; mails = []; failMail = false; schedules = [];
   application.category.annualRenewalFee = fee;
@@ -35,7 +36,7 @@ const prisma = {
     update: async ({ where, data }) => { const m = members.find(m => match(m, where)); Object.assign(m, clean(data)); return m; },
     deleteMany: async ({ where }) => { const count = members.filter(m => match(m, where)).length; members = members.filter(m => !match(m, where)); return { count }; }
   },
-  application: { findFirst: async () => application, findMany: async () => [] },
+  application: { findUnique: async () => application, findFirst: async () => application, findMany: async () => [] },
   financialTransaction: {
     findFirst: async ({ where }) => invoices.find(i => match(i, where)) || null,
     findUnique: async ({ where }) => { const i = invoices.find(i => match(i, where)); return i ? { ...i, member: members.find(m => m.id === i.memberId) } : null; },
@@ -61,6 +62,7 @@ const prisma = {
   }
 };
 function mock(path, exports) { const id = require.resolve(path); require.cache[id] = { id, filename: id, loaded: true, exports }; }
+const resetAttempts = require('./support/paymentPrisma').paymentPrisma(prisma);
 mock('../src/config/db.ts', { prisma });
 mock('../src/config/mailer.ts', { sendRawMail: async mail => { if (failMail) throw new Error('SMTP unavailable'); mails.push(mail); } });
 mock('../src/controllers/adminController.ts', { buildDeleteNotificationEmail: name => `Deleted: ${name}` });
@@ -175,7 +177,7 @@ test('manual renewal proof cannot reduce the invoice or bypass late fees', async
   reset(); members[0].membershipExpiresAt = at('2025-12-31T23:59:59Z');
   const bill = await billing.ensureMemberRenewalInvoice('member-1');
   assert.ok(Number(bill.amount) > 50000);
-  const body = { transactionId: bill.id, applicationId: application.id, amount: 50000, currency: 'RWF', txType: 'Annual_Renewal', paymentMethod: 'Manual_Payment', transactionReference: 'BANK-RENEWAL', receiptUrl: 'proof' };
+  const body = { transactionId: bill.id, applicationId: application.id, amount: 50000, currency: 'RWF', txType: 'Annual_Renewal', paymentMethod: 'Manual_Payment', transactionReference: 'BANK-RENEWAL', receiptUrl: 'proof', cpdDocumentUrl: 'report' };
   assert.equal((await call(paymentsController.submitPayment, body)).statusCode, 400);
   const accepted = await call(paymentsController.submitPayment, { ...body, amount: Number(bill.amount) });
   assert.equal(accepted.statusCode, 201); assert.equal(invoices.length, 1); assert.equal(invoices[0].status, 'Pending_Verification');
@@ -184,8 +186,8 @@ test('manual renewal proof cannot reduce the invoice or bypass late fees', async
 test('gateway renewal rejects stale quotes, charges the stored total, and prevents a second in-flight attempt', async () => {
   reset(); members[0].membershipExpiresAt = at('2025-12-31T23:59:59Z');
   const bill = await billing.ensureMemberRenewalInvoice('member-1');
-  const body = { mobilephone: '250788123456', cpdDocumentUrl: 'report', expectedAmount: 50000 };
-  assert.equal((await call(paymentsController.initiateAnnualRenewalPayment, body)).statusCode, 409);
+  const body = { mobilephone: '250788123456', cpdDocumentUrl: 'report', expectedCurrency: 'RWF', expectedAmount: 50000 };
+  assert.equal((await call(paymentsController.initiateAnnualRenewalPayment, body)).statusCode, 400);
   assert.equal((await call(paymentsController.initiateAnnualRenewalPayment, { ...body, expectedAmount: Number(bill.amount) })).statusCode, 200);
   assert.equal(requestedAmount, Number(bill.amount)); assert.equal(invoices.length, 1);
   assert.equal((await call(paymentsController.initiateAnnualRenewalPayment, { ...body, expectedAmount: Number(bill.amount) })).statusCode, 409);
@@ -193,7 +195,7 @@ test('gateway renewal rejects stale quotes, charges the stored total, and preven
 
 test('clearing an early renewal covers its named year rather than the year of payment', async () => {
   reset(); const bill = (await billing.ensureRenewalInvoice(prisma, 'member-1', oct, true)).invoice;
-  bill.status = 'Pending_Verification';
+  bill.status = 'Pending_Verification'; bill.receiptUrl = 'proof'; bill.cpdDocumentUrl = 'report';
   const cleared = await call(paymentsController.verifyPayment, { transactionId: bill.id, action: 'Paid' });
   assert.equal(cleared.statusCode, 200);
   assert.equal(members[0].membershipExpiresAt.toISOString(), '2027-12-31T21:59:59.999Z');
@@ -202,7 +204,7 @@ test('clearing an early renewal covers its named year rather than the year of pa
 test('a verified overdue renewal can reactivate the preserved account', async () => {
   reset(); members[0].membershipExpiresAt = at('2024-12-31T23:59:59Z');
   const bill = (await billing.ensureRenewalInvoice(prisma, 'member-1', new Date(), true)).invoice;
-  members[0].renewalDeactivatedAt = new Date(); bill.status = 'Pending_Verification';
+  members[0].renewalDeactivatedAt = new Date(); bill.status = 'Pending_Verification'; bill.receiptUrl = 'proof'; bill.cpdDocumentUrl = 'report';
   const cleared = await call(paymentsController.verifyPayment, { transactionId: bill.id, action: 'Paid' });
   assert.equal(cleared.statusCode, 200); assert.equal(members[0].renewalDeactivatedAt, null);
   assert.ok(audits.some(a => a.actionType === 'RENEWAL_ACCOUNT_REACTIVATED'));
@@ -246,7 +248,7 @@ test('payment immediately prepares one next invoice and early maintenance sends 
 test('verified renewal prepares the following year while replay cannot create duplicates', async () => {
   reset();
   const bill = await billing.ensureMemberRenewalInvoice(members[0].id, oct);
-  bill.status = 'Pending_Verification';
+  bill.status = 'Pending_Verification'; bill.receiptUrl = 'proof'; bill.cpdDocumentUrl = 'report';
   const res = await call(paymentsController.verifyPayment, { transactionId: bill.id, action: 'Paid' });
   assert.equal(res.statusCode, 200);
   assert.equal(invoices.length, 2);
@@ -269,7 +271,7 @@ test('an unpaid category annual fee prevents another invoice for the same next y
 test('prepaying next year suppresses the old expiry reminders despite a new unpaid future invoice', async () => {
   reset();
   const bill = await billing.ensureMemberRenewalInvoice(members[0].id, oct);
-  bill.status = 'Pending_Verification';
+  bill.status = 'Pending_Verification'; bill.receiptUrl = 'proof'; bill.cpdDocumentUrl = 'report';
   const cleared = await call(paymentsController.verifyPayment, { transactionId: bill.id, action: 'Paid' });
   assert.equal(cleared.statusCode, 200);
   assert.equal(invoices.length, 2);
