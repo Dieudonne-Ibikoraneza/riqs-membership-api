@@ -11,6 +11,7 @@ import { ApplicationStatus, Prisma } from '@prisma/client';
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import { v4 as uuidv4 } from 'uuid';
+import { z } from 'zod';
 import { pickAuthoritativeTransaction, memberStatusWhereConditions } from '../utils/membershipUtils';
 
 // Staff and regular members share the `members` table; this is what distinguishes a staff
@@ -207,6 +208,67 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
   } catch (error: any) {
     console.error('[Admin Queue] Error:', error.message);
     return res.status(500).json({ error: 'Internal server error fetching administrative queue.' });
+  }
+}
+
+const applicationReportDates = z.object({
+  submittedFrom: z.iso.date().optional(),
+  submittedTo: z.iso.date().optional(),
+});
+
+export async function getApplicationStatusReport(req: AuthenticatedRequest, res: Response) {
+  const { status = 'all' } = req.query;
+  const reportableStatuses = Object.values(ApplicationStatus).filter(value => value !== ApplicationStatus.Draft);
+  const selectedStatuses = status === 'all'
+    ? reportableStatuses
+    : reportableStatuses.filter(value => value === status);
+
+  if (selectedStatuses.length === 0) {
+    return res.status(400).json({ error: 'Select a valid submitted application status.' });
+  }
+
+  const dates = applicationReportDates.safeParse(req.query);
+  if (!dates.success) {
+    return res.status(400).json({ error: 'Enter valid submission dates in YYYY-MM-DD format.' });
+  }
+
+  const { submittedFrom, submittedTo } = dates.data;
+  if (submittedFrom && submittedTo && submittedFrom > submittedTo) {
+    return res.status(400).json({ error: 'The start date must be on or before the end date.' });
+  }
+
+  const where: Prisma.ApplicationWhereInput = { status: { in: selectedStatuses } };
+  if (submittedFrom || submittedTo) {
+    // Use Kigali midnight and an exclusive upper bound to include the entire end date.
+    where.submittedAt = {};
+    if (submittedFrom) where.submittedAt.gte = new Date(`${submittedFrom}T00:00:00+02:00`);
+    if (submittedTo) {
+      const nextDay = new Date(`${submittedTo}T00:00:00+02:00`);
+      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+      where.submittedAt.lt = nextDay;
+    }
+  }
+
+  try {
+    const applications = await prisma.application.findMany({
+      where,
+      orderBy: [{ submittedAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
+      select: {
+        id: true,
+        status: true,
+        submittedAt: true,
+        approvedAt: true,
+        firmName: true,
+        practiceLocation: true,
+        member: { select: { fullName: true } },
+        category: { select: { categoryName: true } },
+      },
+    });
+
+    return res.json({ applications });
+  } catch (error) {
+    console.error('[Application Status Report] Error:', error);
+    return res.status(500).json({ error: 'Failed to fetch the application status report.' });
   }
 }
 

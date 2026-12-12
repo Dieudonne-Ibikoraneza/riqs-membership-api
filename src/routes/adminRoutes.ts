@@ -8,7 +8,7 @@ const upload = multer({ storage: multer.memoryStorage() });
 import { requireRoles } from '../middleware/rbac';
 import { uploadRateLimiter } from '../middleware/rateLimiter';
 import {
-  getReviewQueue, handleReviewDecision,
+  getReviewQueue, getApplicationStatusReport, handleReviewDecision,
   handleReviewerAction, handleApproverDecision,
   getApplicationDetail, assignReviewer,
   getStatusHistory, getDocumentVersions,
@@ -73,6 +73,7 @@ router.put('/system/certificate-signatories/:role', requireAuth, requireRoles(['
  *         description: Internal server error
  */
 router.get('/queue', requireAuth, requireRoles(['admin', 'admin_assistant', 'reviewer', 'head_reviewer', 'approver']), getReviewQueue);
+router.get('/reports/application-status', requireAuth, requireRoles(['admin', 'approver']), getApplicationStatusReport);
 
 /**
  * @openapi
