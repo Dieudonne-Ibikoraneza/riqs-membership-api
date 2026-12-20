@@ -90,11 +90,14 @@ export async function runMentorshipChecks(now = new Date()) {
     }
 }
 
-export async function runScheduledMaintenance(now = new Date()) {
+export async function runGatewayReconciliation() {
   try {
     const { reconcilePendingGatewayPayments } = await import('../controllers/paymentController');
     await reconcilePendingGatewayPayments();
   } catch (error: any) { console.error('[Cron Jobs] gateway reconciliation:', error.message); }
+}
+
+export async function runScheduledMaintenance(now = new Date()) {
   for (const [name, task] of [
     ['locked account cleanup', cleanupExpiredLockedAccounts],
     ['renewal lifecycle', runRenewalChecks],
@@ -107,7 +110,12 @@ export async function runScheduledMaintenance(now = new Date()) {
 
 export function startCronJobs() {
   console.log('[Cron Jobs] Scheduling maintenance at 00:00 and 12:00 Africa/Kigali.');
-  return cron.schedule(RENEWAL_CRON, () => runScheduledMaintenance(), {
+  console.log('[Cron Jobs] Checking unresolved provider payments every five minutes.');
+  const gateway = cron.schedule('*/5 * * * *', () => runGatewayReconciliation(), {
+    timezone: RENEWAL_TIMEZONE, noOverlap: true, name: 'riqs-gateway-reconciliation'
+  });
+  const maintenance = cron.schedule(RENEWAL_CRON, () => runScheduledMaintenance(), {
     timezone: RENEWAL_TIMEZONE, noOverlap: true, name: 'riqs-twice-daily-maintenance'
   });
+  return { gateway, maintenance };
 }
