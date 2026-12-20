@@ -7,7 +7,7 @@ import * as path from 'path';
 import swaggerUi from 'swagger-ui-express';
 
 // Import configurations
-import { prisma } from './config/db';
+import { prisma, verifyDatabaseConnection } from './config/db';
 import { swaggerSpec } from './config/swagger';
 
 // Import route systems
@@ -139,16 +139,24 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 });
 
 // 6. Bootstrap Server listener
-startCronJobs();
 const server = http.createServer(app);
-initializeSocket(server);
 
-server.listen(PORT, () => {
-  console.log(`=================================================`);
-  console.log(`[RIQS REST API] Standalone Backend Active.`);
-  console.log(`[RIQS REST API] Server Listening: http://localhost:${PORT}`);
-  console.log(`[RIQS REST API] Environment Mode: Development`);
-  console.log(`[RIQS REST API] Interactive Docs: http://localhost:${PORT}/api-docs`);
-  console.log(`[RIQS REST API] WebSockets: Initialized`);
-  console.log(`=================================================`);
+// Verify the actual target before accepting payments or starting background work.
+verifyDatabaseConnection().then(databaseName => {
+  console.log('[Database] Connected database:', JSON.stringify(databaseName));
+  initializeSocket(server);
+  startCronJobs();
+  server.listen(PORT, () => {
+    console.log(`=================================================`);
+    console.log(`[RIQS REST API] Standalone Backend Active.`);
+    console.log(`[RIQS REST API] Server Listening: http://localhost:${PORT}`);
+    console.log(`[RIQS REST API] Environment Mode: ${process.env.NODE_ENV || 'development'}`);
+    console.log(`[RIQS REST API] Interactive Docs: http://localhost:${PORT}/api-docs`);
+    console.log(`[RIQS REST API] WebSockets: Initialized`);
+    console.log(`=================================================`);
+  });
+}).catch(async () => {
+  console.error('[Database] Startup verification failed. Check the database target, credentials, connectivity and migrations.');
+  await prisma.$disconnect();
+  process.exitCode = 1;
 });
