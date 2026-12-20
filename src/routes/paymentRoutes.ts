@@ -23,6 +23,13 @@ import {
 
 const router = Router();
 
+// History and provider-status responses must reflect the latest stored result.
+// Apply this before authentication so errors cannot be cached either.
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
+
 // Guards member-facing and gateway endpoints from accidental hammering (e.g. a runaway poll loop).
 const paymentRateLimiter = rateLimit({
   windowMs: 60 * 1000,
