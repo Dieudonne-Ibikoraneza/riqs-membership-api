@@ -117,6 +117,9 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
     const isAdminAssistant = userRole === 'admin_assistant';
     const isApprover = userRole === 'approver';
     const isReviewerOrHead = userRole === 'reviewer' || userRole === 'head_reviewer';
+    if (view === 'reviewed' && !isReviewerOrHead) {
+      return res.status(403).json({ error: 'Reviewed applications are available to reviewers only.' });
+    }
 
     // 2. Apply role-based visibility: each role only sees their slice of the workflow
     if (isAdmin || isAdminAssistant) {
@@ -142,7 +145,24 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
         status: 'Correction_Required',
         statusHistory: { some: { oldStatus: 'Under_Review', newStatus: 'Correction_Required' } }
       };
-      if (view === 'all' || (status && !filterMembershipUpgrades)) {
+      if (view !== 'all') {
+        // Match SubmitReviewNote's round calculation before counting or paginating.
+        const reviewed = await prisma.$queryRaw<{ id: string }[]>`
+          SELECT r.application_id AS id FROM application_reviews r
+          WHERE r.reviewer_id = ${req.user!.id}::uuid
+            AND r.review_round = 1 + (
+              SELECT count(*) FROM application_status_history h
+              WHERE h.application_id = r.application_id
+                AND h.old_status = 'Pending_Approval' AND h.new_status = 'Under_Review'
+            )`;
+        const ids = reviewed.map(row => row.id);
+        // A membership upgrade is a separate task from the original review.
+        const upgrade = { mentorshipAssignment: { status: { in: MEMBERSHIP_UPGRADE_QUEUE_STAGES } } };
+        andConditions.push(view === 'reviewed'
+          ? { id: { in: ids }, NOT: upgrade }
+          : { OR: [{ id: { notIn: ids } }, upgrade] });
+      }
+      if (view === 'all' || view === 'reviewed') {
         andConditions.push({ OR: [
           { status: { in: ['Under_Review', 'Pending_Approval', 'Approved', 'Rejected'] } },
           reviewerCorrection
@@ -171,7 +191,7 @@ export async function getReviewQueue(req: AuthenticatedRequest, res: Response) {
         where: whereClause,
         skip,
         take,
-        orderBy,
+        orderBy: sortKey === 'id' ? orderBy : [orderBy, { id: 'asc' }],
         include: {
           member: { select: { fullName: true, email: true, isFellow: true, isHonorary: true, honors: true } },
           category: { select: { categoryName: true, location: true } },
