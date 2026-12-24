@@ -59,3 +59,23 @@ test('unsupported sort inputs fall back to name ascending', async () => {
   await directory({ sortKey: 'passwordHash', sortDir: 'invalid' });
   assert.deepEqual(query.orderBy, [{ fullName: 'asc' }, { id: 'asc' }]);
 });
+
+test('old directory searches, printed QR codes, photos and mentor URLs resolve the migrated ID', async () => {
+  const legacy = 'RIQS-2026-PrQS-0011';
+  const expected = 'RIQS/2026/PrQS/0011';
+  await directory({ search: legacy });
+  assert.equal(query.where.OR[2].membershipId.contains, expected);
+  const { verifyMember, verifyMemberPhoto, getMentorById } = require('../src/controllers/memberController.ts');
+  prisma.member.findUnique = async ({ where }) => {
+    query = where;
+    return { membershipId: expected, applications: [], systemRole: 'Mentor' };
+  };
+  for (const handler of [verifyMember, verifyMemberPhoto, getMentorById]) {
+    for (const membershipId of [legacy, expected]) {
+      const res = { status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
+      await handler({ params: { membershipId } }, res);
+      assert.equal(query.membershipId, expected);
+      assert.equal(res.code, handler === verifyMemberPhoto ? 404 : 200);
+    }
+  }
+});

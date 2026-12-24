@@ -7,7 +7,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import { z } from 'zod';
 import { deriveMemberClass, getCertificateCode } from '../utils/membershipUtils';
-import { nextMembershipId } from './progressionController';
+import { legacyMembershipId, nextMembershipId, normalizeMembershipId } from '../utils/membershipId';
 
 // Re-enabled at the user's request after import testing was completed.
 const SEND_BULK_IMPORT_WELCOME_EMAILS = true;
@@ -66,15 +66,12 @@ async function importOneRow(row: ImportRow, actionByEmail: string, importedAt: D
       return { ...base, status: 'skipped', reason: 'Email already registered.' };
     }
 
-    let membershipId = row.membershipIdOverride || undefined;
-    if (membershipId) {
-      const existingById = await prisma.member.findUnique({ where: { membershipId } });
+    const override = row.membershipIdOverride && normalizeMembershipId(row.membershipIdOverride);
+    if (override) {
+      const existingById = await prisma.member.findFirst({ where: { membershipId: { in: [override, legacyMembershipId(override)] } } });
       if (existingById) {
-        return { ...base, status: 'skipped', reason: `Membership ID ${membershipId} already exists.` };
+        return { ...base, status: 'skipped', reason: `Membership ID ${override} already exists.` };
       }
-    } else {
-      const certCode = getCertificateCode(row.categoryCode);
-      membershipId = await nextMembershipId(`RIQS-${row.registrationYear}-${certCode}-`);
     }
 
     const membershipClass = deriveMemberClass(row.categoryCode);
@@ -82,9 +79,10 @@ async function importOneRow(row: ImportRow, actionByEmail: string, importedAt: D
     const passwordHash = await bcrypt.hash(tempPassword, 10);
     const approvedAt = new Date(`${row.registrationYear}-01-01T00:00:00.000Z`);
     const membershipExpiresAt = importMembershipExpiry(importedAt);
-    const transactionReference = `IMPORT-${membershipId}`;
 
     const member = await prisma.$transaction(async (tx) => {
+      const membershipId = override || await nextMembershipId(tx, row.registrationYear, getCertificateCode(row.categoryCode));
+      const transactionReference = `IMPORT-${legacyMembershipId(membershipId)}`;
       const created = await tx.member.create({
         data: {
           email: normalizedEmail,
@@ -149,9 +147,10 @@ async function importOneRow(row: ImportRow, actionByEmail: string, importedAt: D
           details: `Bulk-imported from legacy roster (${row.sourceSheet}): ${row.fullName} (${row.email}) as ${row.categoryCode}, membership ID ${membershipId}.`,
         },
       });
-      return created;
+      return { id: created.id, membershipId };
     });
 
+    const { membershipId } = member;
     if (SEND_BULK_IMPORT_WELCOME_EMAILS) {
       sendRawMail({
         to: row.email,

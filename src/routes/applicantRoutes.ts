@@ -124,7 +124,7 @@ router.put('/student-association', requireAuth, upsertStudentAssociation);
  *                       example: 50.00
  *                     riqsMembershipId:
  *                       type: string
- *                       example: RIQS-2022-CORP-0012
+ *                       example: RIQS/2022/CORP/0012
  *     responses:
  *       200:
  *         description: Shareholder percentages successfully verified and locked

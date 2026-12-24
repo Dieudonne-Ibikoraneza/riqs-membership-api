@@ -490,7 +490,7 @@ async function main() {
       fullName: 'Dieudonne Admin',
       systemRole: SystemRole.Admin,
       membershipClass: MemberClass.Professional,
-      membershipId: 'RIQS-2010-PrQS-0001',
+      membershipId: 'RIQS/2010/PrQS/0001',
       isEmailVerified: true,
       passwordHash
     },
@@ -499,7 +499,7 @@ async function main() {
       fullName: 'Dieudonne Reviewer',
       systemRole: SystemRole.Reviewer,
       membershipClass: MemberClass.Professional,
-      membershipId: 'RIQS-2015-PrQS-0002',
+      membershipId: 'RIQS/2015/PrQS/0002',
       isEmailVerified: true,
       passwordHash
     },
@@ -508,7 +508,7 @@ async function main() {
       fullName: 'Dieudonne Approver',
       systemRole: SystemRole.Approver,
       membershipClass: MemberClass.Professional,
-      membershipId: 'RIQS-2015-PrQS-0003',
+      membershipId: 'RIQS/2015/PrQS/0003',
       isEmailVerified: true,
       passwordHash
     },
@@ -517,7 +517,7 @@ async function main() {
       fullName: 'Dieudonne Teacher',
       systemRole: SystemRole.Teacher,
       membershipClass: MemberClass.Professional,
-      membershipId: 'RIQS-2012-PrQS-0004',
+      membershipId: 'RIQS/2012/PrQS/0004',
       isEmailVerified: true,
       passwordHash
     },
@@ -526,7 +526,7 @@ async function main() {
       fullName: 'Dieudonne Mentor',
       systemRole: SystemRole.Mentor,
       membershipClass: MemberClass.Technologist,
-      membershipId: 'RIQS-2018-TcQS-0001',
+      membershipId: 'RIQS/2018/TcQS/0001',
       isEmailVerified: true,
       phoneNumber: '+250788123456',
       passwordHash

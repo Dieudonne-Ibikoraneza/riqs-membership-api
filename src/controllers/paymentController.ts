@@ -5,7 +5,7 @@ import { prisma } from '../config/db';
 import { TransactionType, TransactionStatus, Prisma, FinancialTransaction } from '@prisma/client';
 import { deriveMemberClass, getCertificateCode } from '../utils/membershipUtils';
 import { sendMail } from '../config/mailer';
-import { nextMembershipId } from './progressionController';
+import { legacyMembershipId, nextMembershipId, membershipSearchTerm, normalizeMembershipId } from '../utils/membershipId';
 import { finalizeApplicationSubmission } from './applicantController';
 import { finalizeStudentApplicationSubmission } from './teacherController';
 import * as paymentGateway from '../services/paymentGatewayService';
@@ -220,7 +220,7 @@ export async function getPendingPayments(req: AuthenticatedRequest, res: Respons
     OR: [
       { member: { fullName: { contains: term, mode: 'insensitive' } } },
       { member: { email: { contains: term, mode: 'insensitive' } } },
-      { member: { membershipId: { contains: term, mode: 'insensitive' } } },
+      { member: { membershipId: { contains: membershipSearchTerm(term), mode: 'insensitive' } } },
       { transactionReference: { contains: term, mode: 'insensitive' } },
       { providerTransactionId: { contains: term, mode: 'insensitive' } }
     ]
@@ -368,7 +368,7 @@ export async function sendReservedCollection(res: Response, invoice: FinancialTr
     const member = await prisma.member.findUniqueOrThrow({ where: { id: invoice.memberId } });
     const { data, httpStatus } = await paymentGateway.requestPayment({
       amount: Number(invoice.amount), mobilephone: phone, requesttransactionid: invoice.providerTransactionId!,
-      payerCode: member.membershipId || member.id, payerNames: member.fullName, payerEmail: member.email
+      payerCode: member.membershipId ? legacyMembershipId(member.membershipId) : member.id, payerNames: member.fullName, payerEmail: member.email
     });
     if (!data?.success) {
       // Server errors and uncertain responses retain their reservation for status reconciliation.
@@ -460,7 +460,7 @@ async function settleApcUpgradePayment(transactionId: string, verifiedByEmail?: 
       return { invoice: paid, activated: false, settled: true };
     }
     if (assessment.status !== 'Passed' || !app.pendingUpgradeCategoryId || !app.pendingUpgradeCertCode) throw new Error('The council-approved upgrade for this invoice could not be found.');
-    const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${app.pendingUpgradeCertCode}-`, tx);
+    const membershipId = await nextMembershipId(tx, new Date().getFullYear(), app.pendingUpgradeCertCode);
     await tx.member.update({ where: { id: invoice.memberId }, data: {
       membershipId, membershipClass: app.pendingUpgradeClass,
       membershipExpiresAt: coveredExpiry, ...(reactivate ? { renewalDeactivatedAt: null } : {}),
@@ -505,7 +505,7 @@ async function settleCategoryActivation(transactionId: string, verifiedByEmail?:
     const apcInvoice = await tx.financialTransaction.findFirst({ where: { upgradeAssessmentId: invoice.categoryActivationAssessmentId, status: 'Paid' } });
     const app = invoice.application;
     if (!assessment || assessment.status !== 'Passed' || assessment.memberId !== invoice.memberId || assessment.applicationId !== app.id || !apcInvoice || !app.pendingUpgradeClass || !app.pendingUpgradeCategoryId || !app.pendingUpgradeCertCode) throw new Error('The passed APC and approved category could not be verified.');
-    const membershipId = invoice.member.membershipClass === app.pendingUpgradeClass ? invoice.member.membershipId! : await nextMembershipId(`RIQS-${new Date().getFullYear()}-${app.pendingUpgradeCertCode}-`, tx);
+    const membershipId = invoice.member.membershipClass === app.pendingUpgradeClass ? invoice.member.membershipId! : await nextMembershipId(tx, new Date().getFullYear(), app.pendingUpgradeCertCode);
     const nextCategoryYear = addMembershipYears(invoice.member.membershipExpiresAt ?? new Date());
     const categoryCoverage = invoice.membershipCoverageUntil && invoice.membershipCoverageUntil > nextCategoryYear
       ? invoice.membershipCoverageUntil : nextCategoryYear;
@@ -691,9 +691,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string, tx: P
   if (transaction.txType === 'First_Year_Fee' && application.category && !member.membershipId) {
     const currentYear = new Date().getFullYear();
     const certCode = getCertificateCode(application.category.categoryCode);
-    const prefix = `RIQS-${currentYear}-${certCode}-`;
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${prefix}))::text AS locked`;
-    generatedMembershipId = await nextMembershipId(prefix, tx);
+    generatedMembershipId = await nextMembershipId(tx, currentYear, certCode);
     generatedMembershipClass = deriveMemberClass(application.category.categoryCode);
   }
 
@@ -701,7 +699,7 @@ async function finalizeFirstYearFeeGatewayClearance(transactionId: string, tx: P
   let upgradeMembershipId: string | null = null;
   if (pendingUpgrade && pendingUpgrade.pendingUpgradeCertCode) {
     const currentYear = new Date().getFullYear();
-    upgradeMembershipId = await nextMembershipId(`RIQS-${currentYear}-${pendingUpgrade.pendingUpgradeCertCode}-`, tx);
+    upgradeMembershipId = await nextMembershipId(tx, currentYear, pendingUpgrade.pendingUpgradeCertCode);
   }
 
   const ops: any[] = [tx.member.update({ where: { id: member.id }, data: {
@@ -1083,7 +1081,7 @@ export async function validateUrubutoPayer(req: Request, res: Response) {
     const member = await prisma.member.findFirst({
       where: {
         OR: [
-          { membershipId: String(payerCode) },
+          { membershipId: normalizeMembershipId(String(payerCode)) },
           ...(String(payerCode).match(/^[0-9a-f-]{36}$/i) ? [{ id: String(payerCode) }] : [])
         ]
       },
@@ -1104,7 +1102,7 @@ export async function validateUrubutoPayer(req: Request, res: Response) {
       timestamp: urubutoTimestamp(),
       data: {
         merchant_code: merchantCode,
-        payer_code: member.membershipId || member.id,
+        payer_code: String(payerCode),
         payer_names: member.fullName,
         currency: 'RWF',
         payer_must_pay_total_amount: 'NO',
