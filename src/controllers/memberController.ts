@@ -1,3 +1,4 @@
+import { membershipSearchTerm, normalizeMembershipId } from '../utils/membershipId';
 import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
@@ -25,7 +26,7 @@ export async function getPublicMembersDirectory(req: Request, res: Response) {
       whereClause.OR = [
         { fullName: { contains: search as string, mode: 'insensitive' } },
         { email: { contains: search as string, mode: 'insensitive' } },
-        { membershipId: { contains: search as string, mode: 'insensitive' } }
+        { membershipId: { contains: membershipSearchTerm(String(search)), mode: 'insensitive' } }
       ];
     }
 
@@ -114,7 +115,7 @@ export async function getMentorById(req: Request, res: Response) {
     const { membershipId } = req.params;
 
     const mentor = await prisma.member.findUnique({
-      where: { membershipId: membershipId as string },
+      where: { membershipId: normalizeMembershipId(String(membershipId)) },
       select: {
         fullName: true,
         email: true,
@@ -156,7 +157,7 @@ export async function verifyMember(req: Request, res: Response) {
     if (!membershipId) return res.status(400).json({ error: 'Missing membership ID.' });
 
     const member = await prisma.member.findUnique({
-      where: { membershipId: String(membershipId) },
+      where: { membershipId: normalizeMembershipId(String(membershipId)) },
       select: {
         fullName: true,
         email: true,
@@ -222,7 +223,7 @@ export async function verifyMemberPhoto(req: Request, res: Response) {
     if (!membershipId) return res.status(400).json({ error: 'Missing membership ID.' });
 
     const member = await prisma.member.findUnique({
-      where: { membershipId: String(membershipId) },
+      where: { membershipId: normalizeMembershipId(String(membershipId)) },
       select: { profilePhotoUrl: true }
     });
 

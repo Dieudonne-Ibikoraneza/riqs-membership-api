@@ -1,3 +1,4 @@
+import { changeMembershipCode, legacyMembershipId, nextMembershipId, membershipSearchTerm, normalizeMembershipId } from '../utils/membershipId';
 import { addMembershipYears } from '../services/membershipExpiry';
 import { normalizeCategoryDescription, InvalidCategoryDescription } from '../services/categoryDescription';
 import { paidMembershipYears } from '../services/upgradeBilling';
@@ -1296,7 +1297,7 @@ export async function getMembersRegistry(req: AuthenticatedRequest, res: Respons
         OR: [
           { fullName: { contains: qs, mode: 'insensitive' } },
           { email: { contains: qs, mode: 'insensitive' } },
-          { membershipId: { contains: qs, mode: 'insensitive' } },
+          { membershipId: { contains: membershipSearchTerm(qs), mode: 'insensitive' } },
         ]
       });
     }
@@ -1930,7 +1931,7 @@ export async function assignMentorToApplication(req: AuthenticatedRequest, res: 
         include: { category: true, member: { select: { fullName: true, email: true } } }
       }),
       prisma.member.findFirst({
-        where: { membershipId: mentorMembershipId.trim(), systemRole: 'Mentor' },
+        where: { membershipId: normalizeMembershipId(mentorMembershipId), systemRole: 'Mentor' },
         select: { membershipId: true, fullName: true, email: true, phoneNumber: true }
       })
     ]);
@@ -2882,22 +2883,8 @@ export async function changeMembershipCategory(req: AuthenticatedRequest, res: R
     else if (category.categoryName.toLowerCase().includes('graduate')) newClass = 'Graduate';
     else if (category.categoryName.toLowerCase().includes('firm')) newClass = 'Firm_Local_Small'; // fallback mapping for firm
 
-    let newMembershipId = member.membershipId;
-    if (newMembershipId) {
-       const p = category.categoryCode;
-       // ID format is typically RIQS-YYYY-CODE-XXXX
-       const parts = newMembershipId.split('-');
-       if (parts.length === 4) {
-          parts[2] = p;
-          newMembershipId = parts.join('-');
-       } else {
-         const slashParts = newMembershipId.split('/');
-         if (slashParts.length === 3) {
-            slashParts[1] = p;
-            newMembershipId = slashParts.join('/');
-         }
-       }
-    }
+    const newMembershipId = member.membershipId && changeMembershipCode(member.membershipId, category.categoryCode);
+    const billingId = newMembershipId && legacyMembershipId(newMembershipId);
 
     if (member.applications.length > 0) {
       await prisma.application.update({
@@ -2920,7 +2907,7 @@ export async function changeMembershipCategory(req: AuthenticatedRequest, res: R
          where: { 
            memberId: id, 
            txType: 'First_Year_Fee', 
-           transactionReference: { startsWith: `FYF-${newMembershipId}` }
+           transactionReference: { startsWith: `FYF-${billingId}` }
          }
       });
       if (!existingTx) {
@@ -2931,7 +2918,7 @@ export async function changeMembershipCategory(req: AuthenticatedRequest, res: R
              currency: category.currency || 'RWF',
              txType: 'First_Year_Fee',
              status: 'Unpaid',
-             transactionReference: `FYF-${newMembershipId}-${Date.now()}`,
+             transactionReference: `FYF-${billingId}-${Date.now()}`,
            }
          });
          invoiceUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/member/invoices/${tx.id}`;
@@ -3055,11 +3042,6 @@ export const createHonorableMentionMember = async (req: AuthenticatedRequest, re
     }
 
     const currentYear = new Date().getFullYear();
-    const count = await prisma.member.count({
-      where: { membershipId: { startsWith: `RIQS-${currentYear}-${certCode}-` } }
-    });
-    const membershipId = `RIQS-${currentYear}-${certCode}-${String(count + 1).padStart(4, '0')}`;
-
     const isHonorary = categoryCode === 'HQS';
 
     // Auto-generate password
@@ -3067,22 +3049,25 @@ export const createHonorableMentionMember = async (req: AuthenticatedRequest, re
     const saltRounds = 10;
     const passwordHash = await bcrypt.hash(generatedPassword, saltRounds);
 
-    const member = await prisma.member.create({
-      data: {
-        email,
-        passwordHash,
-        fullName,
-        phoneNumber,
-        nationalIdOrPassport,
-        dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : null,
-        gender,
-        countryOfOrigin,
-        membershipClass,
-        membershipId,
-        isHonorary,
-        systemRole: 'Standard',
-        isEmailVerified: true
-      }
+    const member = await prisma.$transaction(async tx => {
+      const membershipId = await nextMembershipId(tx, currentYear, certCode);
+      return tx.member.create({
+        data: {
+          email,
+          passwordHash,
+          fullName,
+          phoneNumber,
+          nationalIdOrPassport,
+          dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : null,
+          gender,
+          countryOfOrigin,
+          membershipClass,
+          membershipId,
+          isHonorary,
+          systemRole: 'Standard',
+          isEmailVerified: true
+        }
+      });
     });
 
     await prisma.auditLog.create({
@@ -3122,7 +3107,7 @@ export const createHonorableMentionMember = async (req: AuthenticatedRequest, re
     return res.status(201).json({
       success: true,
       message: `${categoryCode} Member created successfully.`,
-      membershipId: member.id,
+      membershipId: member.membershipId,
       temporaryPassword: generatedPassword
     });
   } catch (error: any) {

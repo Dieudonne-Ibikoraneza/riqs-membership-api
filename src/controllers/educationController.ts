@@ -1,3 +1,4 @@
+import { normalizeMembershipId } from '../utils/membershipId';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { prisma } from '../config/db';
@@ -215,17 +216,18 @@ export async function upsertMentorship(req: AuthenticatedRequest, res: Response)
       filledOptions = await Promise.all(
         options.map(async (pm: any) => {
           if (!pm.regNumber) return pm;
+          const regNumber = normalizeMembershipId(pm.regNumber);
           const member = await prisma.member.findUnique({
-            where: { membershipId: pm.regNumber }
+            where: { membershipId: regNumber }
           });
           if (member) {
             return {
-              regNumber: pm.regNumber,
+              regNumber,
               name: member.fullName,
               contact: member.phoneNumber || member.email
             };
           }
-          return pm;
+          return { ...pm, regNumber };
         })
       );
 
@@ -283,7 +285,8 @@ export async function upsertMentorship(req: AuthenticatedRequest, res: Response)
 export async function deleteMentorshipOption(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
 
-  const { applicationId, regNumber } = req.params;
+  const { applicationId } = req.params;
+  const regNumber = normalizeMembershipId(String(req.params.regNumber));
 
   try {
     const mentorship = await prisma.mentorshipAssignment.findUnique({

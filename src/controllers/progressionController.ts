@@ -1,3 +1,4 @@
+import { nextMembershipId } from '../utils/membershipId';
 import { createCategoryActivationInvoice } from '../services/categoryActivation';
 import { invoiceHtml, InvoiceItem } from '../services/upgradeBilling';
 import { Response } from 'express';
@@ -7,31 +8,6 @@ import { ApcStatus, MemberClass, Prisma } from '@prisma/client';
 import { sendRawMail, sendMail } from '../config/mailer';
 import { ensureApcInvoice, apcSchedulingPaymentError, notifyApcInvoice, APC_PAYMENT_REQUIRED } from '../services/apcScheduling';
 import { paidMembershipYears } from '../services/upgradeBilling';
-
-/**
- * Return the next available membership number for a certificate prefix.
- * Counting rows is unsafe because IDs can have gaps after test data is
- * removed (for example, 0001 and 0003 would make count + 1 collide with
- * 0003). Derive the maximum numeric suffix instead.
- */
-export async function nextMembershipId(prefix: string, db: Prisma.TransactionClient = prisma): Promise<string> {
-  const members = await db.member.findMany({
-    where: { membershipId: { startsWith: prefix } },
-    select: { membershipId: true }
-  });
-
-  let next = members.reduce((max, member) => {
-    const match = member.membershipId?.match(/-(\d+)$/);
-    return match ? Math.max(max, Number(match[1])) : max;
-  }, 0) + 1;
-
-  let candidate = `${prefix}${String(next).padStart(4, '0')}`;
-  while (await db.member.findUnique({ where: { membershipId: candidate } })) {
-    next += 1;
-    candidate = `${prefix}${String(next).padStart(4, '0')}`;
-  }
-  return candidate;
-}
 
 // 1. Fetch APC assessment tracking records
 export async function getAPCStatus(req: AuthenticatedRequest, res: Response) {
@@ -369,7 +345,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
         }
       });
 
-      if (newClass && targetCategory) {
+      if (newClass && newCertCode && targetCategory) {
         const upgradeInvoice = await tx.financialTransaction.findFirst({ where: { upgradeAssessmentId: assessmentId } });
         const payments = await tx.financialTransaction.findMany({ where: { memberId: apc.memberId } });
         if (!upgradeInvoice || upgradeInvoice.memberId !== apc.memberId || upgradeInvoice.applicationId !== apc.applicationId || upgradeInvoice.status !== 'Paid' || paidMembershipYears(payments) < 2) {
@@ -382,7 +358,7 @@ export async function approveAPCGrade(req: AuthenticatedRequest, res: Response) 
         } });
         const free = activationInvoice.status === 'Paid';
         if (free) {
-          const membershipId = await nextMembershipId(`RIQS-${new Date().getFullYear()}-${newCertCode}-`, tx);
+          const membershipId = await nextMembershipId(tx, new Date().getFullYear(), newCertCode);
           await tx.member.update({ where: { id: apc.memberId }, data: { membershipId, membershipClass: newClass, membershipExpiresAt: activationInvoice.membershipCoverageUntil } });
           await tx.application.update({ where: { id: apc.applicationId }, data: { categoryId: targetCategory.id, pendingUpgradeClass: null, pendingUpgradeCategoryId: null, pendingUpgradeCertCode: null } });
         }

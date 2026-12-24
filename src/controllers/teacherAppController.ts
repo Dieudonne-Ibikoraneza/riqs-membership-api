@@ -1,3 +1,4 @@
+import { normalizeMembershipId } from '../utils/membershipId';
 import { Request, Response } from 'express';
 import { prisma } from '../config/db';
 import { objectStorage, DEFAULT_BUCKET } from '../config/storage';
@@ -142,6 +143,9 @@ export async function saveStudentMentorship(req: AuthenticatedRequest, res: Resp
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
   const { id } = req.params;
   const { plan, options } = req.body;
+  const preferredMentors = Array.isArray(options) ? options.map(option =>
+    typeof option?.regNumber === 'string' ? { ...option, regNumber: normalizeMembershipId(option.regNumber) } : option
+  ) : options;
 
   try {
     const app = await verifyTeacherAccess(req.user, id);
@@ -149,8 +153,8 @@ export async function saveStudentMentorship(req: AuthenticatedRequest, res: Resp
 
     await prisma.mentorshipAssignment.upsert({
       where: { applicationId: id },
-      update: { mentorshipPlan: plan, preferredMentors: options },
-      create: { applicationId: id, mentorshipPlan: plan, preferredMentors: options }
+      update: { mentorshipPlan: plan, preferredMentors },
+      create: { applicationId: id, mentorshipPlan: plan, preferredMentors }
     });
 
     return res.status(200).json({ message: 'Mentorship saved.' });
@@ -161,7 +165,8 @@ export async function saveStudentMentorship(req: AuthenticatedRequest, res: Resp
 
 export async function deleteStudentMentorshipOption(req: AuthenticatedRequest, res: Response) {
   if (!req.user) return res.status(401).json({ error: 'Access Denied.' });
-  const { id, regNumber } = req.params;
+  const { id } = req.params;
+  const regNumber = normalizeMembershipId(String(req.params.regNumber));
 
   try {
     const app = await verifyTeacherAccess(req.user, id);

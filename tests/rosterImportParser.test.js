@@ -37,7 +37,7 @@ test('registered graduates retain their IDs, exclude invalid and conflicting con
   assert.equal(result.rows.length, 8);
   assert.equal(new Set(result.rows.map(r => r.key)).size, 8);
   assert.ok(result.rows.every(r => r.sourceSheet === 'GRADUATE'));
-  assert.equal(result.rows[0].membershipIdOverride, 'RIQS-2024-GrQS-0025');
+  assert.equal(result.rows[0].membershipIdOverride, 'RIQS/2024/GrQS/0025');
   assert.equal(result.rows[0].include, false);
   assert.equal(result.rows[1].include, false);
   assert.match(result.rows[1].reason, /Duplicate email/);

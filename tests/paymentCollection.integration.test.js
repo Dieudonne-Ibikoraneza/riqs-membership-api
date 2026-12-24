@@ -151,6 +151,14 @@ if (!databaseUrl) {
     assert.equal(attempt.transactionId, f.invoice.id);
   });
 
+  test('a migrated membership keeps the gateway payer code unchanged', async () => {
+    const f = await fixture();
+    const suffix = String(BigInt('0x' + randomUUID().replaceAll('-', '')));
+    await prisma.member.update({ where: { id: f.member.id }, data: { membershipId: `RIQS/2026/PrQS/${suffix}` } });
+    assert.equal((await call(controller.requestGatewayPayment, f, quote(f), 'Admin')).statusCode, 200);
+    assert.equal(gatewayCalls[0].payerCode, `RIQS-2026-PrQS-${suffix}`);
+  });
+
   test('concurrent collection attempts reserve one provider request before external contact', async () => {
     const f = await fixture();
     gatewayReply = async () => { await new Promise(resolve => setTimeout(resolve, 40)); return { httpStatus: 200, data: { success: true, status: 'PENDING' } }; };
@@ -187,7 +195,7 @@ if (!databaseUrl) {
     const paid = await prisma.financialTransaction.findUniqueOrThrow({ where: { id: f.invoice.id } });
     assert.equal(paid.status, 'Paid');
     assert.equal(active.membershipClass, 'Graduate');
-    assert.match(active.membershipId, /^RIQS-\d{4}-GrQS-\d+$/);
+    assert.match(active.membershipId, /^RIQS\/\d{4}\/GrQS\/\d+$/);
     assert.ok(active.membershipExpiresAt > paid.clearedAt);
     await controller.resolveProcessingFeePaymentByProviderId(reference, 'VALID');
     const repeated = await prisma.member.findUniqueOrThrow({ where: { id: f.member.id } });

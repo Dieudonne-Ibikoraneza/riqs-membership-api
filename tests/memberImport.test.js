@@ -6,14 +6,15 @@ let created = [];
 let mails = [];
 let failAudit = false;
 const tx = {
-  member: { create: async ({ data }) => { created.push(data); return { id: 'member-1', ...data }; } },
+  $queryRaw: async () => [],
+  member: { findMany: async () => created, create: async ({ data }) => { created.push(data); return { id: 'member-1', ...data }; } },
   application: { create: async () => ({ id: 'app-1' }) },
   financialTransaction: { create: async () => ({}) },
   auditLog: { create: async () => { if (failAudit) throw new Error('Audit unavailable'); } },
 };
 const prisma = {
   membershipCategory: { findFirst: async () => ({ id: 'cat-1', location: 'Rwandan', processingFee: 10000, currency: 'RWF' }) },
-  member: { findFirst: async ({ where }) => created.find(m => m.email === where.email.equals), findUnique: async () => null },
+  member: { findFirst: async ({ where }) => created.find(m => where.email ? m.email === where.email.equals : where.membershipId.in.includes(m.membershipId)), findUnique: async () => null },
   $transaction: async callback => {
     const before = created.length;
     try { return await callback(tx); } catch (err) { created.length = before; throw err; }
@@ -22,7 +23,6 @@ const prisma = {
 for (const [path, exports] of [
   ['../src/config/db.ts', { prisma }],
   ['../src/config/mailer.ts', { sendRawMail: async mail => { mails.push(mail); } }],
-  ['../src/controllers/progressionController.ts', { nextMembershipId: async prefix => `${prefix}0001` }],
 ]) {
   const id = require.resolve(path);
   require.cache[id] = { id, filename: id, loaded: true, exports };
@@ -93,4 +93,14 @@ test('server derives expiry from this import year rather than registration year 
   assert.equal(res.body.summary.created, 2);
   const year = new Date(Date.now() + 2 * 60 * 60 * 1000).getUTCFullYear();
   assert.ok(created.every(member => member.membershipExpiresAt.toISOString() === `${year}-12-31T21:59:59.999Z`));
+});
+
+test('normalizes legacy overrides, skips equivalent numbers and continues the imported sequence', async () => {
+  const res = await submit({ rows: [
+    row({ membershipIdOverride: 'RIQS-2024-GrQS-0073' }),
+    row({ membershipIdOverride: 'RIQS/2024/GrQS/0073', email: 'second@example.com' }),
+    row({ email: 'third@example.com' }),
+  ] });
+  assert.deepEqual(res.body.summary, { total: 3, created: 2, skipped: 1, failed: 0 });
+  assert.deepEqual(created.map(m => m.membershipId), ['RIQS/2024/GrQS/0073', 'RIQS/2024/GrQS/0074']);
 });

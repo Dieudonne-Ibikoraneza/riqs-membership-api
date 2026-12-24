@@ -1,3 +1,4 @@
+import { normalizeMembershipId } from '../utils/membershipId';
 import { PaymentError, withPaymentLock } from '../services/paymentCollection';
 import { isProcessingFeeWaived, processingFeeClearanceWhere, processingFeeSubmissionWhere, requiredProcessingFeeAmount } from '../services/processingFeeEligibility';
 import { Response } from 'express';
@@ -519,7 +520,7 @@ export async function upsertShareholders(req: AuthenticatedRequest, res: Respons
       phoneNumber: s.phoneNumber,
       citizenship: s.citizenship || 'Rwandan',
       shareholdingPercentage: s.shareholdingPercentage,
-      riqsMembershipId: s.riqsMembershipId || null
+      riqsMembershipId: s.riqsMembershipId ? normalizeMembershipId(s.riqsMembershipId) : null
     }));
 
     await prisma.$transaction([

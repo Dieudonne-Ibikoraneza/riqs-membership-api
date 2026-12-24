@@ -2,6 +2,7 @@
 // Reconcile an already-verified legacy upgrade. Preview by default; never collects,
 // refunds, approves pending proof, changes an amount, creates a bill, or sends mail.
 require('ts-node/register');
+const { legacyMembershipId } = require('../src/utils/membershipId');
 const { prisma } = require('../src/config/db');
 const { Prisma } = require('@prisma/client');
 // This repair reconciles historical calendar-year payments; it must not purchase a new year.
@@ -20,7 +21,7 @@ async function planRepair(tx, reference) {
   const activation = await tx.auditLog.findFirst({ where: {
     memberId: member.id, actionType: 'MEMBERSHIP_UPGRADE_ACTIVATED',
     createdAt: { gte: new Date(payment.clearedAt.getTime() - 5000), lte: new Date(payment.clearedAt.getTime() + 5000) },
-    details: { contains: member.membershipId }
+    OR: [member.membershipId, legacyMembershipId(member.membershipId)].map(contains => ({ details: { contains } }))
   } });
   if (!activation) throw new Error('No matching upgrade activation audit exists; manual review is required.');
   const assessments = await tx.apcAssessment.findMany({ where: { applicationId: payment.applicationId, memberId: member.id, status: 'Passed', approvedAt: { lte: payment.clearedAt } }, orderBy: { approvedAt: 'desc' } });
@@ -28,7 +29,7 @@ async function planRepair(tx, reference) {
   const assessment = assessments[0];
   const stamps = await tx.financialTransaction.findMany({ where: {
     memberId: member.id, applicationId: payment.applicationId, txType: 'Stamp_Fee',
-    transactionReference: { startsWith: `STAMP-${member.membershipId}-` },
+    transactionReference: { startsWith: `STAMP-${legacyMembershipId(member.membershipId)}-` },
     createdAt: { gte: new Date(payment.clearedAt.getTime() - 5000), lte: new Date(payment.clearedAt.getTime() + 5000) }
   } });
   if (stamps.length !== 1) throw new Error('Exactly one existing stamp invoice from the activation is required; no new invoice will be created.');

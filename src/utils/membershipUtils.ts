@@ -2,9 +2,6 @@ import { MemberClass } from '@prisma/client';
 
 /**
  * Maps a category code (from MembershipCategory) to a human-readable certificate code.
- *
- * DB format:          RIQS-2025-PrQS-0001   (dashes — safe for DB unique constraints)
- * Certificate format: RIQS/2025/PrQS/0001   (slashes — used on printed certificates)
  */
 const CERT_CODE_MAP: Record<string, string> = {
   // Local individuals
@@ -43,24 +40,6 @@ const CERT_CODE_MAP: Record<string, string> = {
  */
 export function getCertificateCode(categoryCode: string): string {
   return CERT_CODE_MAP[categoryCode] ?? categoryCode;
-}
-
-/**
- * Converts a DB membership ID (dashes) to certificate display format (slashes).
- *
- * Example: RIQS-2025-PrQS-0001  →  RIQS/2025/PrQS/0001
- */
-export function formatForCertificate(membershipId: string): string {
-  return membershipId.replace(/-/g, '/');
-}
-
-/**
- * Converts a certificate-display membership ID (slashes) back to DB format (dashes).
- *
- * Example: RIQS/2025/PrQS/0001  →  RIQS-2025-PrQS-0001
- */
-export function formatForDb(certificateId: string): string {
-  return certificateId.replace(/\//g, '-');
 }
 
 /**
